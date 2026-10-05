@@ -22,6 +22,7 @@ import { avatarService, attachAvatarPersistence, createLocalAvatarStorage } from
 import { createTauriRelationshipRepository, attachRelationshipCloseHandler } from "./persistence/tauri-relationship-repository";
 import { companionSettings, isQuietHour } from "./companion/companion-settings";
 import { getLastUserActivityAt, isUserPresent } from "./companion/activity";
+import { conversationStore } from "./companion/conversation-store";
 
 const DRIVE_TICK_MS = 1000;
 
@@ -39,9 +40,10 @@ export default function App() {
     let unbindAvatarPersistence: (() => void) | null = null;
 
     const bootstrap = async () => {
-      // 自举顺序：遥测订阅 → 记忆库初始化（建 SQLite 表）→ 行为规则注册
+      // 自举顺序：遥测订阅 → 记忆库初始化（建 SQLite 表）→ 对话记忆全量加载 → 行为规则注册
       telemetry.init();
       await memoryStore.init();
+      await conversationStore.init();
       registerDefaultRules(behaviorVM);
 
       // 在场感知层：绑定到 body（avatar 居中，body 中心≈avatar 中心）

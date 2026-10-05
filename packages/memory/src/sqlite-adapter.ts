@@ -8,11 +8,12 @@
  * 2026-07-21：实现 StorageAdapter 的异步接口（Database.load / execute / select 均为异步）。
  */
 
-import Database from "@tauri-apps/plugin-sql";
+import type Database from "@tauri-apps/plugin-sql";
 import {
   StorageAdapter,
   UserProfileRecord,
   LifecycleEventRecord,
+  MemoryFactRecord,
 } from "./storage-adapter";
 
 const DB_PATH = "sqlite:avatar_memory.db";
@@ -23,7 +24,11 @@ export class SQLiteStorageAdapter implements StorageAdapter {
   public async init(): Promise<void> {
     if (this.db) return;
     try {
-      this.db = await Database.load(DB_PATH);
+      // 延迟加载 Tauri 插件：本模块在 node 测试环境被 import 时不应触发解析。
+      // 该插件只在 Tauri webview 运行时存在；非 Tauri 环境（含 node 测试）
+      // 不会走到这里（createDefaultAdapter 在非 Tauri 下返回 MemoryOnlyAdapter）。
+      const { default: DatabaseMod } = await import("@tauri-apps/plugin-sql");
+      this.db = await DatabaseMod.load(DB_PATH);
       // 注意：tauri-plugin-sql 底层 rusqlite 的 execute 单次只接受一条语句，
       // 多条语句会抛 "cannot execute multiple statements"，必须拆分。
       await this.db.execute(
@@ -41,6 +46,17 @@ export class SQLiteStorageAdapter implements StorageAdapter {
            payload TEXT,
            importance_score REAL DEFAULT 0.5,
            timestamp INTEGER NOT NULL
+         )`,
+      );
+      // 长期记忆事实表：category + text 作为业务唯一键（冲突更新只改 updated_at）。
+      await this.db.execute(
+        `CREATE TABLE IF NOT EXISTS memory_fact (
+           id INTEGER PRIMARY KEY AUTOINCREMENT,
+           category TEXT NOT NULL,
+           text TEXT NOT NULL,
+           source_at INTEGER NOT NULL,
+           updated_at INTEGER NOT NULL,
+           UNIQUE(category, text)
          )`,
       );
       console.log("[SQLiteStorageAdapter 🗄️] SQLite database linked and schema ensured.");
@@ -107,5 +123,48 @@ export class SQLiteStorageAdapter implements StorageAdapter {
     return await db.select<UserProfileRecord[]>(
       "SELECT key, value, confidence, updated_at AS updatedAt FROM user_profile",
     );
+  }
+
+  public async deleteUserProfile(key: string): Promise<void> {
+    const db = this.ensure();
+    await db.execute("DELETE FROM user_profile WHERE key=$1", [key]);
+  }
+
+  public async insertMemoryFact(rec: MemoryFactRecord): Promise<void> {
+    const db = this.ensure();
+    // 冲突更新：同一 (category, text) 再次出现时只刷新 updated_at，保留首次 source_at。
+    await db.execute(
+      `INSERT INTO memory_fact (category, text, source_at, updated_at)
+         VALUES ($1, $2, $3, $4)
+         ON CONFLICT(category, text) DO UPDATE SET
+           updated_at=excluded.updated_at,
+           source_at=MIN(source_at, excluded.source_at)`,
+      [rec.category, rec.text, rec.sourceAt, rec.updatedAt],
+    );
+  }
+
+  public async getAllMemoryFacts(): Promise<MemoryFactRecord[]> {
+    const db = this.ensure();
+    const rows = await db.select<MemoryFactRecord[]>(
+      `SELECT id, category, text, source_at AS sourceAt, updated_at AS updatedAt
+         FROM memory_fact ORDER BY updated_at DESC`,
+    );
+    return rows.map((r) => ({
+      id: r.id,
+      category: r.category,
+      text: r.text,
+      sourceAt: r.sourceAt,
+      updatedAt: r.updatedAt,
+    }));
+  }
+
+  public async deleteMemoryFact(id: number): Promise<void> {
+    const db = this.ensure();
+    await db.execute("DELETE FROM memory_fact WHERE id=$1", [id]);
+  }
+
+  public async clearMemoryFacts(): Promise<void> {
+    const db = this.ensure();
+    await db.execute("DELETE FROM memory_fact");
   }
 }

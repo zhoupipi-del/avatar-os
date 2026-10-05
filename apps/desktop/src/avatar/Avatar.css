@@ -1000,6 +1000,90 @@
 .companion-settings__danger {
   background: rgba(239, 68, 68, 0.85) !important;
 }
+.companion-settings__empty {
+  opacity: 0.6;
+  margin: 8px 0 0;
+  font-size: 12px;
+}
+
+/* —— 她记得的事：事实列表 —— */
+.companion-facts {
+  list-style: none;
+  margin: 10px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 220px;
+  overflow-y: auto;
+}
+.companion-facts__item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.06);
+}
+.companion-facts__tag {
+  flex: none;
+  font-size: 11px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: rgba(217, 70, 111, 0.85);
+  color: #fff;
+  white-space: nowrap;
+}
+.companion-facts__tag--name { background: rgba(99, 102, 241, 0.85); }
+.companion-facts__tag--preference { background: rgba(236, 72, 153, 0.85); }
+.companion-facts__tag--schedule { background: rgba(14, 165, 233, 0.85); }
+.companion-facts__tag--people { background: rgba(168, 85, 247, 0.85); }
+.companion-facts__tag--work { background: rgba(234, 88, 12, 0.85); }
+.companion-facts__tag--health { background: rgba(16, 185, 129, 0.85); }
+.companion-facts__tag--event { background: rgba(245, 158, 11, 0.85); }
+.companion-facts__tag--other { background: rgba(148, 163, 184, 0.85); }
+.companion-facts__text {
+  flex: 1 1 auto;
+  font-size: 12px;
+  line-height: 1.4;
+  word-break: break-word;
+}
+.companion-facts__del {
+  flex: none;
+  height: 22px !important;
+  padding: 0 8px !important;
+  background: rgba(239, 68, 68, 0.7) !important;
+}
+
+/* —— 合规区块 —— */
+.companion-compliance__note {
+  margin: 4px 0 0;
+  font-size: 12px;
+  line-height: 1.5;
+  opacity: 0.75;
+}
+.companion-compliance__banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin-top: 10px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: rgba(99, 102, 241, 0.16);
+  border: 1px solid rgba(99, 102, 241, 0.4);
+  font-size: 12px;
+  line-height: 1.5;
+}
+.companion-compliance__banner--warn {
+  background: rgba(245, 158, 11, 0.16);
+  border-color: rgba(245, 158, 11, 0.45);
+}
+.companion-compliance__banner span {
+  flex: 1 1 auto;
+}
+.companion-settings__exit {
+  background: rgba(239, 68, 68, 0.85) !important;
+}
 
 /* ============================================================
    v0.4.2 — 桌面上的「他」：平时只有人，靠近才出现输入栏

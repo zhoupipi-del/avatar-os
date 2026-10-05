@@ -21,8 +21,8 @@ JSON 字段：
 export const MAX_SPEECH_LENGTH = 80;
 
 export interface JsonLlmBrainOptions {
-  /** 自定义系统提示词（默认 JSON_LLM_SYSTEM_PROMPT）；传函数则每次对话现算（人设 / 当前时间） */
-  readonly systemPrompt?: string | (() => string);
+  /** 自定义系统提示词（默认 JSON_LLM_SYSTEM_PROMPT）；传函数则每次对话现算（人设 / 当前时间 / 记忆） */
+  readonly systemPrompt?: string | (() => string | Promise<string>);
   /** 回复文本最大长度（默认 MAX_SPEECH_LENGTH） */
   readonly maxSpeechLength?: number;
   /** 回退脑（默认 RuleBasedBrain） */
@@ -62,7 +62,7 @@ export interface StatusReportingBrain extends AgentBrain {
 export class JsonLlmBrain implements StatusReportingBrain {
   private readonly provider: LlmProvider;
   private readonly fallback: AgentBrain;
-  private readonly systemPrompt: string | (() => string);
+  private readonly systemPrompt: string | (() => string | Promise<string>);
   private readonly maxSpeechLength: number;
   private readonly memory: ConversationMemory | null;
   private status: BrainStatus;
@@ -109,7 +109,7 @@ export class JsonLlmBrain implements StatusReportingBrain {
   private async thinkInner(input: AgentBrainInput): Promise<AgentBrainOutput> {
     try {
       const systemPrompt =
-        typeof this.systemPrompt === "function" ? this.systemPrompt() : this.systemPrompt;
+        typeof this.systemPrompt === "function" ? await this.systemPrompt() : this.systemPrompt;
       const raw = await this.provider.complete(
         systemPrompt,
         input.text,

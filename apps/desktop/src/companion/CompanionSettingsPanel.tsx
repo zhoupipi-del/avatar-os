@@ -18,6 +18,25 @@ import { localFetch } from "../platform/local-fetch";
 import { useCompanionSettings } from "./useCompanionSettings";
 import { bundledPersona, hasLocalPersonaFile } from "./persona";
 import type { BrainStatus } from "../avatar/agent/json-llm-brain";
+import type { FactCategory, MemoryFact } from "@avatar-os/memory";
+import {
+  REGULATION_NAME,
+  REGULATION_EFFECTIVE_DATE,
+  hasSeenFirstUseHint,
+  markFirstUseHintSeen,
+} from "./compliance";
+
+/** 事实分类 → 中文标签（"她记得的事"列表里用） */
+const CATEGORY_LABELS: Record<FactCategory, string> = {
+  name: "名字",
+  preference: "喜好",
+  schedule: "作息",
+  people: "关系",
+  work: "工作",
+  health: "健康",
+  event: "约定",
+  other: "其他",
+};
 
 export interface CompanionSettingsPanelProps {
   /** 触发重新探测（测试连接），返回最新状态 */
@@ -28,6 +47,18 @@ export interface CompanionSettingsPanelProps {
   readonly onPreviewVoice?: (text: string) => Promise<void>;
   /** 形象（3D 模型）导入 / 恢复 / 体检结果 */
   readonly model?: ModelSectionProps;
+  /** 长期记忆事实列表（大模型从聊天提炼的"关于她的事"） */
+  readonly facts: MemoryFact[];
+  /** 删除单条事实 */
+  readonly onDeleteFact: (id: number) => void;
+  /** 清空全部事实 */
+  readonly onClearFacts: () => void;
+  /** 退出入口（合规要求可随时退出） */
+  readonly onExit?: () => void;
+  /** 连续使用已达 2 小时，需弹出健康提醒 */
+  readonly showLongSessionHint: boolean;
+  /** 用户看过 2 小时提醒后，父级据此重置计时 */
+  readonly onAckLongSession?: () => void;
 }
 
 export interface ModelSectionProps {
@@ -38,7 +69,19 @@ export interface ModelSectionProps {
   readonly onReset: () => Promise<void>;
 }
 
-export function CompanionSettingsPanel({ onTestConnection, memoryCount, onClearMemory, onPreviewVoice, model }: CompanionSettingsPanelProps) {
+export function CompanionSettingsPanel({
+  onTestConnection,
+  memoryCount,
+  onClearMemory,
+  onPreviewVoice,
+  model,
+  facts,
+  onDeleteFact,
+  onClearFacts,
+  onExit,
+  showLongSessionHint,
+  onAckLongSession,
+}: CompanionSettingsPanelProps) {
   const s = useCompanionSettings();
   const locked = companionSettings.isLocked();
   const [testing, setTesting] = useState(false);
@@ -46,6 +89,8 @@ export function CompanionSettingsPanel({ onTestConnection, memoryCount, onClearM
   const [showKey, setShowKey] = useState(false);
   const [confirmClear, setConfirmClear] = useState(false);
   const [personaDraft, setPersonaDraft] = useState<string | null>(null);
+  const [confirmClearFacts, setConfirmClearFacts] = useState(false);
+  const [firstUseSeen, setFirstUseSeen] = useState<boolean>(hasSeenFirstUseHint());
 
   const update = companionSettings.update.bind(companionSettings);
   const personaValue = personaDraft ?? (s.personaText || bundledPersona());
@@ -261,7 +306,131 @@ export function CompanionSettingsPanel({ onTestConnection, memoryCount, onClearM
           </button>
         )}
       </section>
+
+      <section className="companion-settings__card">
+        <h4>她记得的事</h4>
+        <small className="companion-settings__hint">
+          这些是她从聊天里慢慢记住的关于你的事，只存在你本机、可随时删。敏感信息（密码、身份证、银行卡等）不会被记。
+        </small>
+        {facts.length === 0 ? (
+          <p className="companion-settings__empty">还没有记住什么事 —— 多聊几句，她会记住你明确说过的话。</p>
+        ) : (
+          <ul className="companion-facts">
+            {facts.map((f) => (
+              <li key={f.id} className="companion-facts__item">
+                <span className={`companion-facts__tag companion-facts__tag--${f.category}`}>
+                  {CATEGORY_LABELS[f.category] ?? f.category}
+                </span>
+                <span className="companion-facts__text">{f.text}</span>
+                <button
+                  type="button"
+                  className="companion-facts__del"
+                  aria-label="删除这条记忆"
+                  onClick={() => onDeleteFact(f.id)}
+                >
+                  删除
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+        {facts.length > 0 ? (
+          <div className="companion-settings__row">
+            {confirmClearFacts ? (
+              <span className="companion-settings__inline">
+                <button
+                  type="button"
+                  className="companion-settings__danger"
+                  onClick={() => {
+                    onClearFacts();
+                    setConfirmClearFacts(false);
+                  }}
+                >
+                  确认全部清空
+                </button>
+                <button type="button" onClick={() => setConfirmClearFacts(false)}>
+                  取消
+                </button>
+              </span>
+            ) : (
+              <button type="button" onClick={() => setConfirmClearFacts(true)}>
+                全部清空
+              </button>
+            )}
+          </div>
+        ) : null}
+      </section>
+
+      <ComplianceSection
+        showFirstUse={!firstUseSeen}
+        onDismissFirstUse={() => {
+          markFirstUseHintSeen();
+          setFirstUseSeen(true);
+        }}
+        showLongSessionHint={showLongSessionHint}
+        onAckLongSession={() => onAckLongSession?.()}
+        onExit={onExit}
+      />
     </div>
+  );
+}
+
+/**
+ * 合规区块：落实《人工智能拟人化互动服务管理暂行办法》（2026 年 7 月 15 日施行）
+ * 的三项要求：首次使用提示 / 连续 2 小时提醒 / 退出入口。
+ */
+function ComplianceSection({
+  showFirstUse,
+  onDismissFirstUse,
+  showLongSessionHint,
+  onAckLongSession,
+  onExit,
+}: {
+  showFirstUse: boolean;
+  onDismissFirstUse: () => void;
+  showLongSessionHint: boolean;
+  onAckLongSession: () => void;
+  onExit?: () => void;
+}) {
+  const [hideLong, setHideLong] = useState(false);
+  return (
+    <section className="companion-settings__card companion-compliance">
+      <h4>关于这个虚拟形象</h4>
+      <p className="companion-compliance__note">
+        我是运行在本机上的虚拟形象，由《{REGULATION_NAME}》（{REGULATION_EFFECTIVE_DATE}施行）规范。
+        我记住的关于你的事只存在你的设备里，你可以随时在上面逐条删除或一键清空。
+      </p>
+
+      {showFirstUse ? (
+        <div className="companion-compliance__banner">
+          <span>
+            首次使用提示：我是 AI 虚拟形象，不是真人。我们聊过的内容和记住的事都只留在你本机，你随时可以删除或退出。
+          </span>
+          <button type="button" onClick={onDismissFirstUse}>
+            知道了
+          </button>
+        </div>
+      ) : null}
+
+      {showLongSessionHint && !hideLong ? (
+        <div className="companion-compliance__banner companion-compliance__banner--warn">
+          <span>
+            你已经连续陪我聊了挺久了，记得起来活动一下、休息眼睛～我是虚拟形象，不会累，但你的身体要紧。
+          </span>
+          <button type="button" onClick={() => { setHideLong(true); onAckLongSession(); }}>
+            好的
+          </button>
+        </div>
+      ) : null}
+
+      {onExit ? (
+        <div className="companion-settings__row">
+          <button type="button" className="companion-settings__exit" onClick={() => onExit()}>
+            退出
+          </button>
+        </div>
+      ) : null}
+    </section>
   );
 }
 

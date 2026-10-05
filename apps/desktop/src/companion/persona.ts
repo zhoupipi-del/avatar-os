@@ -64,19 +64,36 @@ const CHAT_FORMAT = `## 回复格式（必须遵守）
 - emotion.type 只能取：neutral / happy / sad / thinking / curious / tired（你说这句话时的表情）
 - intensity 是 0~1 的数字。`;
 
-/** 对话大脑（JsonLlmBrain）的系统提示词 */
-export function buildChatSystemPrompt(settings: CompanionSettings, now = new Date(), persona = resolvePersonaText(settings)): string {
-  return [
+/**
+ * 对话大脑（JsonLlmBrain）的系统提示词。
+ * memoryLines：长期记忆里"关于她的事"的纯文本条目（已过滤淡出/敏感）。
+ * 需求 1c：没有记忆就不加这一节；有记忆才加"自然地用，不要背出来，不要每句都提"的指引。
+ */
+export function buildChatSystemPrompt(
+  settings: CompanionSettings,
+  now = new Date(),
+  persona = resolvePersonaText(settings),
+  memoryLines?: string[],
+): string {
+  const sections: string[] = [
     persona,
     ...identityLines(settings),
     `现在是 ${describeNow(now)}。`,
     "结合之前的聊天记录自然接话，记住她说过的事。",
-    COMPANION_GROUND_RULES,
-    CHAT_FORMAT,
-    describeCustomMotionsForPrompt(),
-  ]
-    .filter(Boolean)
-    .join("\n\n");
+  ];
+
+  if (memoryLines && memoryLines.length > 0) {
+    sections.push(
+      [
+        "## 你记得关于她的事",
+        ...memoryLines.map((line) => `- ${line}`),
+        "自然地用这些记忆接话：不要每句都提，更不要像背书一样把几条全搬出来；只在合适的时候，自然地带出一两句。",
+      ].join("\n"),
+    );
+  }
+
+  sections.push(COMPANION_GROUND_RULES, CHAT_FORMAT, describeCustomMotionsForPrompt());
+  return sections.filter(Boolean).join("\n\n");
 }
 
 /** 主动陪伴（RuntimeKernel → CognitionEngine）的人设开头；格式要求由 CognitionEngine 追加 */

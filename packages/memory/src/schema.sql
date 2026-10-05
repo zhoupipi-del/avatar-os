@@ -22,7 +22,14 @@ CREATE TABLE IF NOT EXISTS lifecycle_event (
   timestamp INTEGER NOT NULL
 );
 
--- 预置示例数据：第二天唤醒时能够说出"昨天你晚上11点才结束工作"
-INSERT OR REPLACE INTO user_profile (key, value, updated_at) VALUES
-('user_name', '张老师', 1784534400000),
-('work_style', '习惯深夜备课', 1784534400000);
+-- 3. 长期记忆事实表 (Long-term Memory Facts)
+-- 大模型从聊天里提炼的"关于她的事"，按固定分类存储。
+-- 不预置任何示例数据——预置数据会在 init 时覆盖真实数据（曾误置示例姓名冲掉真名，已移除）。
+-- 冲突更新：同一 (category, text) 再次出现时仅更新 updated_at；可逐条删除、可全部清空。
+CREATE TABLE IF NOT EXISTS memory_fact (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  category TEXT NOT NULL,            -- 固定分类：name/preference/schedule/people/work/health/event/other
+  text TEXT NOT NULL,                -- 提炼后的事实文本（已清洗）
+  source_at INTEGER NOT NULL,        -- 首次被记住的时间戳
+  updated_at INTEGER NOT NULL        -- 最近一次被确认/更新的时间戳
+);

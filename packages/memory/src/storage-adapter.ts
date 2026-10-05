@@ -27,6 +27,15 @@ export interface LifecycleEventRecord {
   timestamp: number;
 }
 
+/** 长期记忆事实（大模型从聊天中提炼的"关于她的事"） */
+export interface MemoryFactRecord {
+  id: number;
+  category: string;
+  text: string;
+  sourceAt: number;
+  updatedAt: number;
+}
+
 export interface StorageAdapter {
   init(): Promise<void>;
   insertLifecycleEvent(event: LifecycleEventRecord): Promise<void>;
@@ -34,10 +43,16 @@ export interface StorageAdapter {
   upsertUserProfile(rec: UserProfileRecord): Promise<void>;
   getUserProfile(key: string): Promise<UserProfileRecord | null>;
   getAllUserProfile(): Promise<UserProfileRecord[]>;
+  deleteUserProfile(key: string): Promise<void>;
+  insertMemoryFact(rec: MemoryFactRecord): Promise<void>;
+  getAllMemoryFacts(): Promise<MemoryFactRecord[]>;
+  deleteMemoryFact(id: number): Promise<void>;
+  clearMemoryFacts(): Promise<void>;
 }
 
 const PROFILE_KEY = "avataros:user_profile";
 const EVENT_KEY = "avataros:lifecycle_event";
+const FACT_KEY = "avataros:memory_fact";
 
 /**
  * LocalStorageAdapter — 浏览器环境真实持久化
@@ -46,7 +61,9 @@ const EVENT_KEY = "avataros:lifecycle_event";
 export class LocalStorageAdapter implements StorageAdapter {
   private profiles: Map<string, UserProfileRecord> = new Map();
   private events: LifecycleEventRecord[] = [];
+  private facts: MemoryFactRecord[] = [];
   private nextId = 1;
+  private factNextId = 1;
 
   public async init(): Promise<void> {
     try {
@@ -60,6 +77,11 @@ export class LocalStorageAdapter implements StorageAdapter {
         this.events = JSON.parse(e) as LifecycleEventRecord[];
         this.nextId = this.events.reduce((m, x) => Math.max(m, x.id), 0) + 1;
       }
+      const f = window.localStorage.getItem(FACT_KEY);
+      if (f) {
+        this.facts = JSON.parse(f) as MemoryFactRecord[];
+        this.factNextId = this.facts.reduce((m, x) => Math.max(m, x.id), 0) + 1;
+      }
     } catch (err) {
       console.warn("[LocalStorageAdapter] load failed, starting empty:", err);
     }
@@ -68,6 +90,7 @@ export class LocalStorageAdapter implements StorageAdapter {
   private persist() {
     window.localStorage.setItem(PROFILE_KEY, JSON.stringify([...this.profiles.values()]));
     window.localStorage.setItem(EVENT_KEY, JSON.stringify(this.events));
+    window.localStorage.setItem(FACT_KEY, JSON.stringify(this.facts));
   }
 
   public async insertLifecycleEvent(event: LifecycleEventRecord): Promise<void> {
@@ -92,6 +115,37 @@ export class LocalStorageAdapter implements StorageAdapter {
   public async getAllUserProfile(): Promise<UserProfileRecord[]> {
     return [...this.profiles.values()];
   }
+
+  public async deleteUserProfile(key: string): Promise<void> {
+    this.profiles.delete(key);
+    this.persist();
+  }
+
+  public async insertMemoryFact(rec: MemoryFactRecord): Promise<void> {
+    const idx = this.facts.findIndex((f) => f.category === rec.category && f.text === rec.text);
+    if (idx >= 0) {
+      // 冲突更新：保留原 id / source_at，仅刷新 updated_at（对齐 SQLite ON CONFLICT DO UPDATE）
+      const old = this.facts[idx];
+      this.facts[idx] = { ...old, updatedAt: rec.updatedAt, sourceAt: Math.min(old.sourceAt, rec.sourceAt) };
+    } else {
+      this.facts.push({ ...rec, id: this.factNextId++ });
+    }
+    this.persist();
+  }
+
+  public async getAllMemoryFacts(): Promise<MemoryFactRecord[]> {
+    return [...this.facts];
+  }
+
+  public async deleteMemoryFact(id: number): Promise<void> {
+    this.facts = this.facts.filter((f) => f.id !== id);
+    this.persist();
+  }
+
+  public async clearMemoryFacts(): Promise<void> {
+    this.facts = [];
+    this.persist();
+  }
 }
 
 export function createDefaultAdapter(): StorageAdapter {
@@ -108,10 +162,12 @@ export function createDefaultAdapter(): StorageAdapter {
 }
 
 /** 非浏览器环境的纯内存兜底（不持久化，仅保证类型完整） */
-class MemoryOnlyAdapter implements StorageAdapter {
+export class MemoryOnlyAdapter implements StorageAdapter {
   private profiles = new Map<string, UserProfileRecord>();
   private events: LifecycleEventRecord[] = [];
+  private facts: MemoryFactRecord[] = [];
   private nextId = 1;
+  private factNextId = 1;
   public async init(): Promise<void> {}
   public async insertLifecycleEvent(event: LifecycleEventRecord): Promise<void> {
     this.events.push({ ...event, id: this.nextId++ });
@@ -127,5 +183,26 @@ class MemoryOnlyAdapter implements StorageAdapter {
   }
   public async getAllUserProfile(): Promise<UserProfileRecord[]> {
     return [...this.profiles.values()];
+  }
+  public async deleteUserProfile(key: string): Promise<void> {
+    this.profiles.delete(key);
+  }
+  public async insertMemoryFact(rec: MemoryFactRecord): Promise<void> {
+    const idx = this.facts.findIndex((f) => f.category === rec.category && f.text === rec.text);
+    if (idx >= 0) {
+      const old = this.facts[idx];
+      this.facts[idx] = { ...old, updatedAt: rec.updatedAt, sourceAt: Math.min(old.sourceAt, rec.sourceAt) };
+    } else {
+      this.facts.push({ ...rec, id: this.factNextId++ });
+    }
+  }
+  public async getAllMemoryFacts(): Promise<MemoryFactRecord[]> {
+    return [...this.facts];
+  }
+  public async deleteMemoryFact(id: number): Promise<void> {
+    this.facts = this.facts.filter((f) => f.id !== id);
+  }
+  public async clearMemoryFacts(): Promise<void> {
+    this.facts = [];
   }
 }

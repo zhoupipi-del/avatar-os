@@ -68,14 +68,17 @@ import { useAdvancedDebug } from "../../demo/demo-runtime";
 import { DemoStatusBar } from "../../demo/DemoStatusBar";
 import { localFetch } from "../../platform/local-fetch";
 import { companionSettings } from "../../companion/companion-settings";
-import { CompanionBrain } from "../../companion/companion-brain";
+import { CompanionBrain, createProviderFromSettings } from "../../companion/companion-brain";
 import { conversationStore } from "../../companion/conversation-store";
 import { markUserActivity } from "../../companion/activity";
 import { useCompanionSettings } from "../../companion/useCompanionSettings";
 import { CompanionSettingsPanel } from "../../companion/CompanionSettingsPanel";
+import { SessionTimer } from "../../companion/compliance";
+import { memoryStore, type MemoryFact } from "@avatar-os/memory";
 import { CompanionVoice } from "../../companion/cloud-voice";
 import { SpeechPerformance } from "../../companion/speech-performance";
 import { AudioLipSyncDriver } from "../agent/audio-lip-sync";
+import { MemoryExtractor } from "../agent/memory-extractor";
 import {
   AgentInputOverlay,
   AgentRuntime,
@@ -92,8 +95,7 @@ import {
   type BrainStatus,
   type AgentBodyBridge,
   type AgentEmotion,
-  type AgentIntent,
-  type LipShapeProbeResult,
+  type AgentIntent,  type LipShapeProbeResult,
   type LipSyncNoopStatus,
   type LipSyncRhythmStatus,
   type TextVisemeExpressionDriverStatus,
@@ -115,6 +117,8 @@ declare global {
       customMotions(): readonly CustomMotion[];
       /** 换形象后试一下：说一句话（看嘴型）+ 开心表情 + 挥手 */
       tryLook(): void;
+      /** 退出入口（合规要求可随时退出） */
+      quit(): Promise<void>;
     };
   }
 }
@@ -140,6 +144,8 @@ interface VrmEngine {
   busyUntil: number;
   unbindProactive?: () => void;
   unbindSettings?: () => void;
+  /** 长期记忆提取器释放（清空闲定时器） */
+  disposeMemoryExtractor?: () => void;
   /** 朗读门面：克隆声音（云端）/ 系统语音，负责在出声时启动嘴型 */
   voice?: CompanionVoice;
   /** 五元音频谱口型；无频谱时回落文本节奏。 */
@@ -791,10 +797,22 @@ function VoidModel({
         lipSyncRhythm,
         textVisemeExpression,
       );
-      // 多轮对话记忆（全局 conversationStore，localStorage 持久化；主动陪伴也读写它）
+      // 多轮对话记忆（全局 conversationStore，SQLite 全量落盘 / 浏览器退回 localStorage；主动陪伴也读写它）
       // 大脑按 ⚙ 陪伴设置实时切换：云端 / 本机 Ollama / 离线规则；人设与当前时间每次现算
       const memory = conversationStore;
-      const brain = new CompanionBrain({ store: companionSettings, memory, fetchImpl: localFetch });
+      // 长期记忆提取器（需求 1b）：把每轮对话交给大模型提炼"关于她的事"，落盘到 memory_fact。
+      // 复用用户当前设置的 LLM provider；攒够轮数或空闲后后台触发，失败静默。
+      const memoryExtractor = new MemoryExtractor({
+        getProvider: () => createProviderFromSettings(companionSettings.get(), localFetch),
+        getTranscript: () => conversationStore.recent(24),
+      });
+      const brain = new CompanionBrain({
+        store: companionSettings,
+        memory,
+        fetchImpl: localFetch,
+        onTurn: (t) => memoryExtractor.noteTurn(t),
+      });
+      engine.disposeMemoryExtractor = () => memoryExtractor.dispose();
       engine.memory = memory;
       engine.brain = brain;
       void brain.probe().then((st) => {
@@ -829,6 +847,8 @@ function VoidModel({
         onAgentSpeech(p.text);
         speakWithBody(engine, p.text);
         memory.append("assistant", p.text);
+        // 主动陪伴说的话也喂给长期记忆提取器，让它一并参与提炼
+        memoryExtractor.noteTurn({ role: "assistant", text: p.text, at: Date.now() });
       });
       window.__avatarOSAgent = {
         receiveText(text: string) {
@@ -871,6 +891,20 @@ function VoidModel({
           agentBody.setEmotion({ type: "happy", intensity: 0.8 });
           agentBody.playIntent({ type: "GREET", intensity: 0.8 });
         },
+        async quit() {
+          // Tauri 环境关闭主窗口即退出；浏览器里 window.close 通常无效（非脚本打开的页面），
+          // 但作为兜底仍尝试，真正的退出在客户端生效。
+          try {
+            const mod = await import("@tauri-apps/api/window");
+            await mod.getCurrentWindow().close();
+          } catch {
+            try {
+              window.close();
+            } catch {
+              /* 忽略：环境不支持退出 */
+            }
+          }
+        },
       };
 
       // 9. 闲时活动：在桌面上走走 / 偶尔做个招牌动作（⚙ 可关）
@@ -910,6 +944,7 @@ function VoidModel({
         eng.performance?.cancel();
         eng.unbindProactive?.();
         eng.stopIdleActivity?.();
+        eng.disposeMemoryExtractor?.();
         restoreGait(eng.gaitSaved);
         eng.unbindSettings?.();
         eng.voice?.dispose();
@@ -1087,6 +1122,11 @@ export function VoidVrmSkin({ mood }: SkinProps) {
   const companion = useCompanionSettings();
   const displayName = companion.companionName.trim() || "VOID";
 
+  // 长期记忆事实列表（"她记得的事"面板用）——仅在设置打开时加载并跟随变更刷新
+  const [memoryFacts, setMemoryFacts] = useState<MemoryFact[]>([]);
+  const [longSession, setLongSession] = useState(false);
+  const sessionTimerRef = useRef<SessionTimer | null>(null);
+
   // 输入栏（含设置按钮）平时隐藏：鼠标移到小人身上时出现，离开 2.5 秒后收起；
   // 正在输入 / 等回复 / 开着设置时保持显示。桌面上大部分时间只看到人。
   const [hovering, setHovering] = useState(false);
@@ -1104,6 +1144,35 @@ export function VoidVrmSkin({ mood }: SkinProps) {
   useEffect(() => () => {
     if (hideTimer.current) window.clearTimeout(hideTimer.current);
   }, []);
+
+  // 设置抽屉打开时加载事实列表，并订阅内存层变更实时刷新（删除/清空后立即反映）
+  useEffect(() => {
+    if (!settingsOpen) return;
+    let unsub: (() => void) | undefined;
+    const refresh = async () => {
+      const list = await memoryStore.listFacts();
+      setMemoryFacts(list);
+    };
+    void refresh();
+    unsub = memoryStore.onFactsChanged(() => {
+      void refresh();
+    });
+    return () => {
+      unsub?.();
+    };
+  }, [settingsOpen]);
+
+  // 连续使用计时：跨过 2 小时弹健康提醒（合规要求）
+  useEffect(() => {
+    const timer = new SessionTimer(() => setLongSession(true));
+    sessionTimerRef.current = timer;
+    timer.start();
+    return () => {
+      timer.stop();
+      sessionTimerRef.current = null;
+    };
+  }, []);
+
   const dockVisible = hovering || inputActive || thinking || settingsOpen;
 
   // —— 形象：默认模型，或用户在 ⚙ 里导入的 .vrm（存在本机，不用改程序目录、不用重新打包） ——
@@ -1337,6 +1406,15 @@ export function VoidVrmSkin({ mood }: SkinProps) {
           <CompanionSettingsPanel
             memoryCount={engineRef.current?.memory?.size() ?? conversationStore.size()}
             onClearMemory={() => window.__avatarOSAgent?.clearMemory()}
+            facts={memoryFacts}
+            onDeleteFact={(id) => void memoryStore.deleteFact(id)}
+            onClearFacts={() => void memoryStore.clearFacts()}
+            onExit={() => void window.__avatarOSAgent?.quit()}
+            showLongSessionHint={longSession}
+            onAckLongSession={() => {
+              setLongSession(false);
+              sessionTimerRef.current?.reset();
+            }}
             onPreviewVoice={async (text) => {
               if (!voice) throw new Error("声音模块还没准备好，稍后再试");
               await voice.preview(text);

@@ -14,7 +14,16 @@ import {
   createDefaultAdapter,
   UserProfileRecord,
   LifecycleEventRecord,
+  MemoryFactRecord,
 } from "./storage-adapter";
+import {
+  type FactCategory,
+  type MemoryFact,
+  normalizeIncomingFact,
+  isFaded,
+  enforceCap,
+  MAX_FACTS,
+} from "./memory-facts";
 
 export interface UserProfile {
   key: string;
@@ -54,7 +63,19 @@ export class MemoryStore {
       importance_score REAL DEFAULT 0.5,
       timestamp INTEGER NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS memory_fact (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      category TEXT NOT NULL,
+      text TEXT NOT NULL,
+      source_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      UNIQUE(category, text)
+    );
   `;
+
+  /** 事实变更订阅者（UI 删除/清空后刷新用） */
+  private factListeners = new Set<() => void>();
 
   constructor(adapter?: StorageAdapter) {
     this.adapter = adapter ?? createDefaultAdapter();
@@ -69,8 +90,24 @@ export class MemoryStore {
       : null;
     console.log(
       `[MemoryStore] initialized. profiles=${profileCount}, events=${events.length}. ` +
-        `DDL (Tauri prod): user_profile + lifecycle_event`,
+        `DDL (Tauri prod): user_profile + lifecycle_event + memory_fact`,
     );
+  }
+
+  /** 订阅事实变更（删除/清空后回调，用于刷新 UI） */
+  public onFactsChanged(cb: () => void): () => void {
+    this.factListeners.add(cb);
+    return () => this.factListeners.delete(cb);
+  }
+
+  private emitFactsChanged() {
+    this.factListeners.forEach((cb) => {
+      try {
+        cb();
+      } catch {
+        /* 单个订阅者异常不影响其他 */
+      }
+    });
   }
 
   /** 写入一条行为/生命周期事件到本地持久层 */
@@ -106,6 +143,88 @@ export class MemoryStore {
 
   public async dumpEvents(): Promise<LifecycleEventRecord[]> {
     return await this.adapter.getAllLifecycleEvents();
+  }
+
+  // ------- 长期记忆事实（大模型从聊天提炼的"关于她的事"） -------
+
+  /**
+   * 记住一条事实：category + 文本。冲突更新（同一 category+文本只刷新 updated_at）。
+   * 返回落盘后的事实（含分配到的 id），失败返回 null。
+   */
+  public async saveFact(category: FactCategory, text: string, at: number = Date.now()): Promise<MemoryFact | null> {
+    const fact = normalizeIncomingFact({ category, text }, at);
+    if (!fact) return null;
+    const rec: MemoryFactRecord = {
+      id: 0,
+      category: fact.category,
+      text: fact.text,
+      sourceAt: fact.sourceAt,
+      updatedAt: fact.updatedAt,
+    };
+    await this.adapter.insertMemoryFact(rec);
+    // 重新读取以拿到真实 id（SQLite 自增 / localStorage 内存分配）
+    const all = await this.adapter.getAllMemoryFacts();
+    const stored = all.find((f) => f.category === fact.category && f.text === fact.text) ?? null;
+    this.emitFactsChanged();
+    return stored
+      ? { id: stored.id, category: stored.category as FactCategory, text: stored.text, sourceAt: stored.sourceAt, updatedAt: stored.updatedAt }
+      : null;
+  }
+
+  /** 读取全部事实（按 updated_at 降序）。fadedOnly 可只取已淡出的，默认全部。 */
+  public async listFacts(): Promise<MemoryFact[]> {
+    const rows = await this.adapter.getAllMemoryFacts();
+    return rows.map((r) => ({
+      id: r.id,
+      category: r.category as FactCategory,
+      text: r.text,
+      sourceAt: r.sourceAt,
+      updatedAt: r.updatedAt,
+    }));
+  }
+
+  /** 注入对话用的"活"事实：排除已淡出（>30 天未确认）的，按 updated_at 降序。 */
+  public async listActiveFacts(now: number = Date.now()): Promise<MemoryFact[]> {
+    const all = await this.listFacts();
+    return all.filter((f) => !isFaded(f.updatedAt, now));
+  }
+
+  public async deleteFact(id: number): Promise<void> {
+    await this.adapter.deleteMemoryFact(id);
+    this.emitFactsChanged();
+  }
+
+  public async clearFacts(): Promise<void> {
+    await this.adapter.clearMemoryFacts();
+    this.emitFactsChanged();
+  }
+
+  /**
+   * 硬上限裁剪：保留 updated_at 最新的 cap 条，删除其余（旧的）。
+   * 提取器每轮落盘后调用，保证全局 ≤ cap（默认 50，对齐需求"≤50 条"）。
+   * 返回实际删除的条数。
+   */
+  public async pruneFacts(cap: number = MAX_FACTS): Promise<number> {
+    const all = await this.listFacts();
+    if (all.length <= cap) return 0;
+    const kept = new Set(enforceCap(all, cap).map((f) => f.id));
+    let removed = 0;
+    for (const f of all) {
+      if (!kept.has(f.id)) {
+        await this.deleteFact(f.id);
+        removed++;
+      }
+    }
+    return removed;
+  }
+
+  public async deleteProfile(key: string): Promise<void> {
+    await this.adapter.deleteUserProfile(key);
+  }
+
+  public async listProfiles(): Promise<UserProfile[]> {
+    const rows = await this.adapter.getAllUserProfile();
+    return rows.map((r) => ({ key: r.key, value: r.value, confidence: r.confidence, updatedAt: r.updatedAt }));
   }
 
   /**
