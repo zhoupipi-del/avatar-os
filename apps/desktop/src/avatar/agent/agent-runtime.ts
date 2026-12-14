@@ -48,6 +48,15 @@ export class AgentRuntime {
         now: Date.now(),
         signal: pending.signal,
         ...(hasImage ? { imageDataUrl: options!.imageDataUrl!.trim() } : {}),
+        ...(this.body.onSpeechStream
+          ? {
+              onSpeechDelta: (partial: string) => {
+                if (currentSequence === this.sequence) {
+                  this.body.onSpeechStream?.(partial);
+                }
+              },
+            }
+          : {}),
       });
 
       if (currentSequence !== this.sequence) {

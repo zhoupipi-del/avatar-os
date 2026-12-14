@@ -31,6 +31,9 @@ import {
 } from "../avatar/agent/openai-compatible-provider";
 import { readImageFileAsAttachment } from "./vision-companion";
 import { exportVoidPack, importVoidPack } from "./voidpack";
+import { ReminderScheduler, parseNaturalReminder } from "./reminder-scheduler";
+import { VadStateMachine, computeRmsEnergy } from "./vad-listener";
+import { captureScreenAsAttachment, scaleDimensions } from "./screen-capture";
 import type { BrowserTtsController } from "../avatar/agent/browser-tts-controller";
 
 describe("方向 1 & 4：前台在场共情 + 背景音乐识别与律动", () => {
@@ -442,6 +445,144 @@ describe("优先级 3：.voidpack 加密礼物包导出与导入（防明文泄�
     expect(store.isLocked()).toBe(true);
     expect(store.get().companionName).toBe("阿杰");
     expect(store.get().cloudApiKey).toBe("sk-super-secret-deepseek-key-99999");
+  });
+});
+
+describe("后续迭代 1~4：流式首句预热命中 + 口语小闹钟 + 免按键 VAD + 一键截屏", () => {
+  it("流式阶段 prefetchFirstClauseFromStream 预热首句后，speak 直接复用缓存不重复发请求", async () => {
+    const fetchedInputs: string[] = [];
+    const fetchImpl = vi.fn(async (_url: unknown, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as { input?: string };
+      fetchedInputs.push(body.input ?? "");
+      return new Response(new Blob([new Uint8Array([1, 2, 3])], { type: "audio/mpeg" }), { status: 200 });
+    });
+
+    const tts = {
+      speak: vi.fn(() => true),
+      cancel: vi.fn(),
+      getStatus: () => ({ available: true, enabled: true, speaking: false, pending: false, voiceName: null, lang: "zh-CN" }),
+      getVoiceParams: () => ({ rate: 1, pitch: 1, volume: 0.8 }),
+    } as unknown as BrowserTtsController;
+
+    const voice = new CompanionVoice({
+      browserTts: tts,
+      getSettings: () => ({
+        voiceMode: "clone",
+        voiceBaseUrl: "https://api.siliconflow.cn/v1",
+        voiceApiKey: "sk-voice",
+        voiceModel: "FunAudioLLM/CosyVoice2-0.5B",
+        voiceId: "speech:me:1",
+      }),
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      createAudio: () =>
+        ({
+          volume: 1,
+          play: async () => {},
+          pause: () => {},
+          addEventListener: () => {},
+        }) as unknown as PlayableAudio,
+      createObjectUrl: () => "blob:seg",
+      revokeObjectUrl: () => {},
+    });
+
+    // 模拟 LLM 流式刚输出完第一分句和第二个字时触发预热
+    expect(voice.prefetchFirstClauseFromStream("今天工作辛苦啦！快去")).toBe(true);
+    expect(fetchedInputs).toEqual(["今天工作辛苦啦！"]);
+
+    // 随后整句生成完毕调用 speak，首句命中缓存不会再次请求，仅请求第二分句
+    await voice.speak("今天工作辛苦啦！快去喝杯温水，早点休息吧。");
+    expect(fetchedInputs).toEqual(["今天工作辛苦啦！", "快去喝杯温水，早点休息吧。"]);
+  });
+
+  it("parseNaturalReminder 与 ReminderScheduler 支持相对/绝对时间提醒并持久化触发", () => {
+    const base = new Date(2026, 9, 6, 14, 0, 0); // 14:00
+    const r1 = parseNaturalReminder("20分钟后提醒我把汤关火", base);
+    expect(r1?.taskText).toBe("把汤关火");
+    expect(r1?.delayMs).toBe(20 * 60_000);
+
+    const r2 = parseNaturalReminder("半小时后喊我休息一下", base);
+    expect(r2?.taskText).toBe("休息一下");
+    expect(r2?.delayMs).toBe(30 * 60_000);
+
+    const r3 = parseNaturalReminder("下午3点半提醒我开周会", base);
+    expect(r3?.taskText).toBe("开周会");
+    expect(r3?.delayMs).toBe(90 * 60_000);
+
+    let now = base.getTime();
+    const store: Record<string, string> = {};
+    const triggered: string[] = [];
+    const scheduler = new ReminderScheduler({
+      now: () => now,
+      storage: {
+        getItem: (k) => store[k] ?? null,
+        setItem: (k, v) => {
+          store[k] = v;
+        },
+      },
+      onTrigger: (rem) => triggered.push(rem.taskText),
+    });
+
+    scheduler.scheduleFromTurn("10分钟后提醒我喝水");
+    expect(scheduler.list()).toHaveLength(1);
+    now += 5 * 60_000;
+    expect(scheduler.tick()).toHaveLength(0);
+    now += 5 * 60_000;
+    expect(scheduler.tick()).toHaveLength(1);
+    expect(triggered).toEqual(["喝水"]);
+    expect(scheduler.list()).toHaveLength(0);
+  });
+
+  it("VadStateMachine 过滤短促噪声、检测连续人声开口与静音收尾，并在播音时防自激回声", () => {
+    expect(computeRmsEnergy([0, 0, 0])).toBe(0);
+    expect(computeRmsEnergy([0.5, -0.5])).toBeCloseTo(0.5);
+
+    let suppressed = false;
+    const onStart = vi.fn();
+    const onEnd = vi.fn();
+    const vad = new VadStateMachine({
+      speechThreshold: 0.04,
+      silenceThreshold: 0.02,
+      minSpeechMs: 200,
+      maxSilenceMs: 600,
+      isSuppressed: () => suppressed,
+      onSpeechStart: onStart,
+      onSpeechEnd: onEnd,
+    });
+
+    // 短促敲击（仅 100ms）不触发开口
+    vad.step(0.08, 100);
+    vad.step(0.005, 100);
+    expect(onStart).not.toHaveBeenCalled();
+
+    // 连续说话满 240ms → 触发 onSpeechStart
+    vad.step(0.06, 120);
+    vad.step(0.06, 120);
+    expect(onStart).toHaveBeenCalledOnce();
+    expect(vad.isSpeaking()).toBe(true);
+
+    // 连续静音满 600ms → 触发 onSpeechEnd
+    vad.step(0.005, 300);
+    expect(onEnd).not.toHaveBeenCalled();
+    vad.step(0.005, 300);
+    expect(onEnd).toHaveBeenCalledOnce();
+    expect(vad.isSpeaking()).toBe(false);
+
+    // 自身播音（suppressed=true）时绝不误唤醒
+    suppressed = true;
+    vad.step(0.1, 300);
+    expect(onStart).toHaveBeenCalledOnce();
+  });
+
+  it("captureScreenAsAttachment 等比缩放并封装屏幕截图为 VisionAttachment", async () => {
+    expect(scaleDimensions(2560, 1440, 1280)).toEqual({ width: 1280, height: 720 });
+    expect(scaleDimensions(800, 600, 1280)).toEqual({ width: 800, height: 600 });
+
+    const att = await captureScreenAsAttachment({
+      captureBlobImpl: async () => new Blob([new Uint8Array([0xff, 0xd8, 0xff])], { type: "image/jpeg" }),
+    });
+    expect(att.fileName).toBe("screen-capture.jpg");
+    expect(att.mimeType).toBe("image/jpeg");
+    expect(att.dataUrl.startsWith("data:image/jpeg;base64,")).toBe(true);
   });
 });
 

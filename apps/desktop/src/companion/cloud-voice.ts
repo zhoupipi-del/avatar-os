@@ -237,11 +237,59 @@ export class CompanionVoice {
   private audioCtx: AudioContext | null = null;
   private audioPlaying = false;
   private callbacks: SpeakCallbacks | null = null;
+  /** 流式首句预热缓存：LLM 还在生成后半段时提前合成首句音频，speak() 时直接命中零重复请求 */
+  private readonly prefetchCache = new Map<string, { promise: Promise<Blob>; at: number }>();
 
   constructor(private readonly deps: CompanionVoiceDeps) {}
 
   getStatus(): CompanionVoiceStatus {
     return this.status;
+  }
+
+  /**
+   * 预热合成单个短分句（供流式 LLM 输出中途调用）。
+   * 若后续 30 秒内 speak() 用到相同分句，将直接复用此 Promise，把端到端首字出声延迟压到最低。
+   */
+  prefetch(clauseText: string): Promise<Blob> | null {
+    const clause = clauseText.trim();
+    const tts = this.deps.browserTts;
+    if (!clause || !tts.getStatus().enabled) return null;
+    const settings = this.deps.getSettings();
+    if (!isCloneVoiceReady(settings)) return null;
+    const params = tts.getVoiceParams();
+    const key = `${settings.voiceId}|${params.rate}|${clause}`;
+    const existing = this.prefetchCache.get(key);
+    if (existing && Date.now() - existing.at < 30_000) {
+      return existing.promise;
+    }
+    const client = new CloudTtsClient({
+      baseUrl: settings.voiceBaseUrl,
+      apiKey: settings.voiceApiKey,
+      model: settings.voiceModel,
+      voice: settings.voiceId,
+      fetchImpl: this.deps.fetchImpl,
+    });
+    const promise = client.synthesize(clause, { speed: params.rate });
+    promise.catch(() => {
+      if (this.prefetchCache.get(key)?.promise === promise) {
+        this.prefetchCache.delete(key);
+      }
+    });
+    this.prefetchCache.set(key, { promise, at: Date.now() });
+    return promise;
+  }
+
+  /**
+   * 当流式文本中已经出现第一个完整分句（≥4 字且带句末标点）时，立即在后台预热首句 TTS。
+   */
+  prefetchFirstClauseFromStream(partialSpeech: string): boolean {
+    const trimmed = partialSpeech.trim();
+    if (!trimmed) return false;
+    const match = /^([^。！？!?；;\n]{4,}[。！？!?；;\n]+)/.exec(trimmed);
+    if (match?.[1]) {
+      return this.prefetch(match[1].trim()) !== null;
+    }
+    return false;
   }
 
   /** 朗读一句话。总是 resolve，不抛错；失败时退回系统语音。 */
@@ -275,8 +323,14 @@ export class CompanionVoice {
         fetchImpl: this.deps.fetchImpl,
       });
       const clauses = splitSpeechIntoClauses(content);
-      // 多分句流水线预合成：首句合成完立即出声，后续分句并行预取、无缝连播
+      // 多分句流水线预合成：若流式阶段已通过 prefetch() 预热过首句，直接命中缓存 Promise，零重复请求
       const blobTasks = clauses.map((clause) => {
+        const cacheKey = `${settings.voiceId}|${params.rate}|${clause.trim()}`;
+        const cached = this.prefetchCache.get(cacheKey);
+        if (cached && Date.now() - cached.at < 30_000) {
+          this.prefetchCache.delete(cacheKey);
+          return cached.promise;
+        }
         const p = client.synthesize(clause, { speed: params.rate, signal: abort.signal });
         p.catch(() => {});
         return p;

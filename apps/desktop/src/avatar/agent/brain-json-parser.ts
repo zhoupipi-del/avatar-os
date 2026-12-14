@@ -1,6 +1,7 @@
 import {
   DEFAULT_AGENT_OUTPUT,
   type AgentBrainOutput,
+  type AgentReminderSpec,
   normalizeAgentEmotion,
   normalizeAgentIntent,
 } from "./agent-intent";
@@ -49,6 +50,7 @@ export function parseBrainJsonOutput(
       intent: normalizeAgentIntent(parsed.intent),
       emotion: normalizeAgentEmotion(parsed.emotion),
       ...normalizeMotionField(parsed.motion),
+      ...normalizeReminderField(parsed.reminder),
     };
   } catch {
     return {
@@ -119,4 +121,16 @@ export function normalizeMotionField(value: unknown): { motion?: string } {
   if (typeof value !== "string") return {};
   const id = value.trim().toUpperCase();
   return /^[A-Z][A-Z0-9_]{1,23}$/.test(id) && id !== "NONE" ? { motion: id } : {};
+}
+
+/** reminder 字段：校验 delayMinutes (0.05 ~ 2880) 与提醒文本 */
+export function normalizeReminderField(value: unknown): { reminder?: AgentReminderSpec } {
+  if (!value || typeof value !== "object") return {};
+  const r = value as Record<string, unknown>;
+  const delayMinutes = Number(r.delayMinutes);
+  const text = typeof r.text === "string" ? r.text.trim().slice(0, 48) : "";
+  if (!Number.isFinite(delayMinutes) || delayMinutes <= 0 || delayMinutes > 2880 || !text) {
+    return {};
+  }
+  return { reminder: { delayMinutes, text } };
 }

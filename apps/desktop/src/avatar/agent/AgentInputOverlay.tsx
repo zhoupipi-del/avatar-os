@@ -18,6 +18,8 @@ export interface AgentInputOverlayProps {
   /** 多模态看图：选择或粘贴图片附件 */
   readonly onAttachImage?: (file: File) => void;
   readonly hasImageAttachment?: boolean;
+  /** 一键截屏给她看 */
+  readonly onCaptureScreen?: () => void;
 }
 
 export function AgentInputOverlay({
@@ -33,6 +35,7 @@ export function AgentInputOverlay({
   interimVoiceText,
   onAttachImage,
   hasImageAttachment = false,
+  onCaptureScreen,
 }: AgentInputOverlayProps) {
   const [text, setText] = useState("");
   const [pending, setPending] = useState(false);
@@ -154,6 +157,24 @@ export function AgentInputOverlay({
             </svg>
           </button>
         </>
+      ) : null}
+
+      {onCaptureScreen ? (
+        <button
+          type="button"
+          className="avatar-agent-input__mic"
+          disabled={disabled}
+          aria-label="截屏给她看"
+          title="截取当前屏幕或窗口画面给她看"
+          onClick={onCaptureScreen}
+        >
+          <svg viewBox="0 0 20 20" width="15" height="15" aria-hidden="true">
+            <path
+              fill="currentColor"
+              d="M3 4.5A1.5 1.5 0 0 1 4.5 3h2.2a.8.8 0 0 1 0 1.6H4.6v2.1a.8.8 0 1 1-1.6 0V4.5zm10.3-.7a.8.8 0 0 1 .8-.8h1.4A1.5 1.5 0 0 1 17 4.5v2.2a.8.8 0 1 1-1.6 0V4.6h-1.5a.8.8 0 0 1-.8-.8zM3.8 12.5a.8.8 0 0 1 .8.8v2.1h2.1a.8.8 0 0 1 0 1.6H4.5A1.5 1.5 0 0 1 3 15.5v-2.2a.8.8 0 0 1 .8-.8zm12.4 0a.8.8 0 0 1 .8.8v2.2a1.5 1.5 0 0 1-1.5 1.5h-1.4a.8.8 0 0 1 0-1.6h1.5v-2.1a.8.8 0 0 1 .8-.8zM10 7.2a2.8 2.8 0 1 0 0 5.6 2.8 2.8 0 0 0 0-5.6z"
+            />
+          </svg>
+        </button>
       ) : null}
 
       {onToggleVoice ? (

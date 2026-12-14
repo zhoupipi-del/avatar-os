@@ -10,6 +10,13 @@ import { markUserActivity } from "../../companion/activity";
 import { localFetch } from "../../platform/local-fetch";
 import { CompanionSpeechInput, type SpeechInputState } from "../../companion/speech-input";
 import { readImageFileAsAttachment, type VisionAttachment } from "../../companion/vision-companion";
+import { captureScreenAsAttachment } from "../../companion/screen-capture";
+import { reminderScheduler, type ScheduledReminder } from "../../companion/reminder-scheduler";
+import {
+  VadWakeListener,
+  isHandsFreeVadEnabled,
+  setHandsFreeVadEnabled,
+} from "../../companion/vad-listener";
 import { exportVoidPack, importVoidPack } from "../../companion/voidpack";
 import {
   loadCustomAvatar,
@@ -24,6 +31,8 @@ export interface UseVoidCompanionExtrasOptions {
   readonly onImportVrmFile: (file: File) => Promise<ModelHealth>;
   readonly onApplyCustomVrmBytes: (bytes: Uint8Array | null, meta: CustomAvatarMeta | null) => void;
   readonly onOpenDock: () => void;
+  /** 当前智能体是否正在思考或播音（用于免按键 VAD 抑制自激回声） */
+  readonly isAvatarBusy?: () => boolean;
 }
 
 export function useVoidCompanionExtras({
@@ -31,12 +40,20 @@ export function useVoidCompanionExtras({
   onImportVrmFile,
   onApplyCustomVrmBytes,
   onOpenDock,
+  isAvatarBusy,
 }: UseVoidCompanionExtrasOptions) {
   const [voiceInputState, setVoiceInputState] = useState<SpeechInputState>("idle");
   const [interimVoiceText, setInterimVoiceText] = useState("");
   const [notice, setNotice] = useState<string | null>(null);
   const [visionAttachment, setVisionAttachment] = useState<VisionAttachment | null>(null);
   const [draggingOver, setDraggingOver] = useState(false);
+  const [handsFreeVad, setHandsFreeVad] = useState<boolean>(() => isHandsFreeVadEnabled());
+  const [reminders, setReminders] = useState<readonly ScheduledReminder[]>(() => reminderScheduler.list());
+
+  useEffect(() => {
+    setReminders(reminderScheduler.list());
+    return reminderScheduler.subscribe((list) => setReminders(list));
+  }, []);
 
   const speechInputRef = useRef<CompanionSpeechInput | null>(null);
   useEffect(() => {
@@ -87,6 +104,53 @@ export function useVoidCompanionExtras({
   const clearVisionAttachment = useCallback(() => {
     setVisionAttachment(null);
   }, []);
+
+  const captureScreen = useCallback(async () => {
+    setNotice(null);
+    try {
+      const att = await captureScreenAsAttachment();
+      setVisionAttachment(att);
+      onOpenDock();
+    } catch (err) {
+      setNotice(err instanceof Error ? err.message : String(err));
+    }
+  }, [onOpenDock]);
+
+  const toggleHandsFreeVad = useCallback((enabled: boolean) => {
+    setHandsFreeVadEnabled(enabled);
+    setHandsFreeVad(enabled);
+  }, []);
+
+  useEffect(() => {
+    if (!handsFreeVad) return;
+    const listener = new VadWakeListener({
+      isSuppressed: () => Boolean(isAvatarBusy?.()),
+      onSpeechStart: () => {
+        if (speechInputRef.current?.getState() === "idle") {
+          onOpenDock();
+          void speechInputRef.current.start({
+            onStateChange: setVoiceInputState,
+            onInterim: (t) => setInterimVoiceText(t),
+            onFinal: (t) => {
+              setInterimVoiceText("");
+              markUserActivity();
+              void window.__avatarOSAgent?.receiveText(t);
+            },
+            onError: (msg) => setNotice(msg),
+          });
+        }
+      },
+      onSpeechEnd: () => {
+        if (speechInputRef.current?.getState() === "listening") {
+          void speechInputRef.current.stop();
+        }
+      },
+    });
+    void listener.start();
+    return () => {
+      listener.stop();
+    };
+  }, [handsFreeVad, isAvatarBusy, onOpenDock]);
 
   const exportGiftPack = useCallback(async (): Promise<string> => {
     const s = companionSettings.get();
@@ -175,6 +239,11 @@ export function useVoidCompanionExtras({
     visionAttachment,
     attachImageFile,
     clearVisionAttachment,
+    captureScreen,
+    handsFreeVad,
+    toggleHandsFreeVad,
+    reminders,
+    removeReminder: (id: string) => reminderScheduler.remove(id),
     exportGiftPack,
     importGiftPackFile,
     draggingOver,

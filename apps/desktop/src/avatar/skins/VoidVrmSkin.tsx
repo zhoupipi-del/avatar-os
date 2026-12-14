@@ -80,6 +80,7 @@ import { CompanionVoice } from "../../companion/cloud-voice";
 import { SpeechPerformance } from "../../companion/speech-performance";
 import { useVoidCompanionExtras } from "./useVoidCompanionExtras";
 import { AmbientRhythmDriver, ambientRhythmBus } from "../../companion/desktop-context";
+import { reminderScheduler } from "../../companion/reminder-scheduler";
 import {
   deriveRelationshipTier,
   findTodaySpecialDates,
@@ -286,11 +287,19 @@ function createVoidAgentBodyBridge(
 ): AgentBodyBridge {
   const body: AgentBodyBridge = {
     perform(output): void {
+      if (output.reminder) {
+        reminderScheduler.scheduleFromTurn("", output.reminder);
+      }
       setAgentSpeech(output.speech);
       speakWithBody(eng, output.speech, () => {
         body.setEmotion(output.emotion);
         if (!(output.motion && body.playMotion?.(output.motion))) body.playIntent(output.intent);
       });
+    },
+    onSpeechStream(partialSpeech: string): void {
+      setThinkingUi(false);
+      setAgentSpeech(partialSpeech);
+      eng.voice?.prefetchFirstClauseFromStream(partialSpeech);
     },
     speakText(text: string): void {
       eng.busyUntil = Date.now() + estimateSpeechHoldMs(text);
@@ -925,6 +934,20 @@ function VoidModel({
       customMotionRegistry.motions = customMotionsLoaded;
       engine.stopIdleActivity = startIdleActivity(engine, () => moodRef.current, activeVoidMotionRef);
 
+      // 9b. 贴心小闹钟 / 定时提醒触发器（方向 2）：到点时主动打断散步、开心挥手并朗读提醒
+      reminderScheduler.setTriggerHandler((rem) => {
+        if (cancelled) return;
+        engine.walker?.interrupt();
+        const nick = companionSettings.get().userNickname.trim();
+        const prefix = nick ? `${nick}，` : "";
+        const alertText = `${prefix}时间到啦！提醒你：${rem.taskText}`;
+        agentBody.setEmotion({ type: "happy", intensity: 0.9 });
+        agentBody.playIntent({ type: "BOUNCE_HAPPY", intensity: 0.9 });
+        agentBody.speakText(alertText);
+        memory.append("assistant", alertText);
+      });
+      reminderScheduler.start();
+
       // 10. 重要纪念日每日首启主动守护（方向 3）：今天若匹配记忆里的生日/纪念日，主动开心庆祝并提醒
       void memoryStore.listActiveFacts().then((facts) => {
         if (cancelled) return;
@@ -976,6 +999,8 @@ function VoidModel({
       if (eng) {
         eng.agentRuntime?.interrupt();
         eng.performance?.cancel();
+        reminderScheduler.setTriggerHandler(undefined);
+        reminderScheduler.stop();
         eng.unbindProactive?.();
         eng.stopIdleActivity?.();
         eng.disposeMemoryExtractor?.();
@@ -1339,6 +1364,11 @@ export function VoidVrmSkin({ mood }: SkinProps) {
     visionAttachment,
     attachImageFile,
     clearVisionAttachment,
+    captureScreen,
+    handsFreeVad,
+    toggleHandsFreeVad,
+    reminders,
+    removeReminder,
     exportGiftPack,
     importGiftPackFile,
     onStageDragOver,
@@ -1350,6 +1380,10 @@ export function VoidVrmSkin({ mood }: SkinProps) {
     onImportVrmFile: importModel,
     onApplyCustomVrmBytes: handleApplyGiftVrm,
     onOpenDock: () => setHovering(true),
+    isAvatarBusy: () =>
+      thinking ||
+      Boolean(engineRef.current?.performance?.isActive()) ||
+      (engineRef.current ? Date.now() < engineRef.current.busyUntil : false),
   });
 
   // Day15A：演示模式开关（仅控制调试可见性，不碰音频/表情/嘴型算法）
@@ -1490,6 +1524,7 @@ export function VoidVrmSkin({ mood }: SkinProps) {
           interimVoiceText={interimVoiceText}
           onAttachImage={(f) => void attachImageFile(f)}
           hasImageAttachment={Boolean(visionAttachment)}
+          onCaptureScreen={() => void captureScreen()}
           busy={thinking || Boolean(agentSpeech)}
           leading={
             <button
@@ -1513,6 +1548,9 @@ export function VoidVrmSkin({ mood }: SkinProps) {
             const imgUrl = visionAttachment?.dataUrl;
             clearVisionAttachment();
             markUserActivity();
+            if (text.trim()) {
+              reminderScheduler.scheduleFromTurn(text);
+            }
             await window.__avatarOSAgent?.receiveText(text, imgUrl ? { imageDataUrl: imgUrl } : undefined);
             markUserActivity();
           }}
@@ -1535,6 +1573,10 @@ export function VoidVrmSkin({ mood }: SkinProps) {
             }}
             onExportVoidPack={exportGiftPack}
             onImportVoidPack={importGiftPackFile}
+            handsFreeVad={handsFreeVad}
+            onToggleHandsFreeVad={toggleHandsFreeVad}
+            reminders={reminders}
+            onRemoveReminder={removeReminder}
             onPreviewVoice={async (text) => {
               if (!voice) throw new Error("声音模块还没准备好，稍后再试");
               await voice.preview(text);

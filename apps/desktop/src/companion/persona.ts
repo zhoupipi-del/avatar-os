@@ -69,7 +69,8 @@ const CHAT_FORMAT = `## 回复格式（必须遵守）
 - speech：像微信聊天一样口语化，一般 1~3 句、不超过 60 个字；不要用 markdown、不要列清单。
 - intent.type 只能取：GREET / GREET_ALT / BOUNCE_HAPPY / HAPPY_IDLE / THINKING / PEEK / SAD_BODY / COMFORT / LISTEN / IDLE / NONE（身体动作，没有合适的就用 NONE）
 - emotion.type 只能取：neutral / happy / sad / thinking / curious / tired（你说这句话时的表情）
-- intensity 是 0~1 的数字。`;
+- intensity 是 0~1 的数字。
+- 如果她明确让你几分钟后或几点提醒她做某事，可额外加上 "reminder":{"delayMinutes":20,"text":"要提醒的事"}。`;
 
 /**
  * 对话大脑（JsonLlmBrain）的系统提示词。

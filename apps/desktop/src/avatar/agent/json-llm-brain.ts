@@ -110,13 +110,17 @@ export class JsonLlmBrain implements StatusReportingBrain {
     try {
       const systemPrompt =
         typeof this.systemPrompt === "function" ? await this.systemPrompt() : this.systemPrompt;
-      const raw = input.imageDataUrl
+      const hasExtraOptions = Boolean(input.imageDataUrl || input.onSpeechDelta);
+      const raw = hasExtraOptions
         ? await this.provider.complete(
             systemPrompt,
             input.text,
             this.buildHistory(),
             input.signal,
-            { imageDataUrl: input.imageDataUrl },
+            {
+              ...(input.imageDataUrl ? { imageDataUrl: input.imageDataUrl } : {}),
+              ...(input.onSpeechDelta ? { onSpeechDelta: input.onSpeechDelta } : {}),
+            },
           )
         : await this.provider.complete(
             systemPrompt,

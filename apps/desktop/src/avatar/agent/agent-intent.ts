@@ -36,6 +36,13 @@ export interface AgentBrainInput {
   readonly signal?: AbortSignal;
   /** 可选：附带给多模态视觉模型的图片 Data URL（如 data:image/jpeg;base64,...） */
   readonly imageDataUrl?: string;
+  /** 可选：当大脑流式产出 speech 增量预览时回调（用于实时更新气泡并提前预热首句 TTS） */
+  readonly onSpeechDelta?: (partialSpeech: string) => void;
+}
+
+export interface AgentReminderSpec {
+  readonly delayMinutes: number;
+  readonly text: string;
 }
 
 export interface AgentBrainOutput {
@@ -44,6 +51,8 @@ export interface AgentBrainOutput {
   readonly emotion: AgentEmotion;
   /** 可选：招牌动作 id（如 HEART）。身体有这个动作时优先播放它，代替 intent 的动作 */
   readonly motion?: string;
+  /** 可选：当用户要求定时提醒时，模型产出的提醒项 */
+  readonly reminder?: AgentReminderSpec;
 }
 
 export interface AgentBrain {
@@ -53,6 +62,8 @@ export interface AgentBrain {
 export interface AgentBodyBridge {
   /** Execute a reply as one speech performance, synchronized with playback. */
   perform?(output: AgentBrainOutput): void;
+  /** 流式增量预览回调：边生成边显示气泡字幕，并提前预热首句 TTS */
+  onSpeechStream?(partialSpeech: string): void;
   speakText(text: string): void;
   playIntent(intent: AgentIntent): void;
   setEmotion(emotion: AgentEmotion): void;

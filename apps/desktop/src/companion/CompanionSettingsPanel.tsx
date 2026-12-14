@@ -27,6 +27,7 @@ import {
 } from "./compliance";
 import { deriveRelationshipTier, getLatestRelationshipState } from "./date-and-relationship";
 import { desktopContextMonitor } from "./desktop-context";
+import type { ScheduledReminder } from "./reminder-scheduler";
 
 /** 事实分类 → 中文标签（"她记得的事"列表里用） */
 const CATEGORY_LABELS: Record<FactCategory, string> = {
@@ -64,6 +65,12 @@ export interface CompanionSettingsPanelProps {
   /** 导出/导入加密 .voidpack 专属陪伴礼物包（免重编译送人） */
   readonly onExportVoidPack?: () => Promise<string>;
   readonly onImportVoidPack?: (file: File) => Promise<string>;
+  /** 免按键语音唤醒（VAD 常驻轻听） */
+  readonly handsFreeVad?: boolean;
+  readonly onToggleHandsFreeVad?: (enabled: boolean) => void;
+  /** 待触发的定时提醒 / 小闹钟列表 */
+  readonly reminders?: readonly ScheduledReminder[];
+  readonly onRemoveReminder?: (id: string) => void;
 }
 
 export interface ModelSectionProps {
@@ -88,6 +95,10 @@ export function CompanionSettingsPanel({
   onAckLongSession,
   onExportVoidPack,
   onImportVoidPack,
+  handsFreeVad = false,
+  onToggleHandsFreeVad,
+  reminders = [],
+  onRemoveReminder,
 }: CompanionSettingsPanelProps) {
   const s = useCompanionSettings();
   const locked = companionSettings.isLocked();
@@ -266,6 +277,16 @@ export function CompanionSettingsPanel({
           />
           <span>闲着时在桌面上走走、做招牌动作、听歌时跟着轻轻点头</span>
         </label>
+        {onToggleHandsFreeVad ? (
+          <label className="companion-settings__check">
+            <input
+              type="checkbox"
+              checked={handsFreeVad}
+              onChange={(e) => onToggleHandsFreeVad(e.currentTarget.checked)}
+            />
+            <span>免按键语音唤醒（对着麦克风开口即可对话，无需每次点按钮）</span>
+          </label>
+        ) : null}
         <label className="companion-settings__field">
           <span>最多每</span>
           <span className="companion-settings__inline">
@@ -289,7 +310,10 @@ export function CompanionSettingsPanel({
         </label>
       </section>
 
-      <RelationshipAndAmbientStatus />
+      <RelationshipAndAmbientStatus
+        reminders={reminders}
+        onRemoveReminder={onRemoveReminder}
+      />
 
       {onExportVoidPack || onImportVoidPack ? (
         <VoidPackGiftSection
@@ -526,12 +550,19 @@ function VoidPackGiftSection({
   );
 }
 
-function RelationshipAndAmbientStatus() {
+function RelationshipAndAmbientStatus({
+  reminders = [],
+  onRemoveReminder,
+}: {
+  reminders?: readonly ScheduledReminder[];
+  onRemoveReminder?: (id: string) => void;
+}) {
   const rel = getLatestRelationshipState();
   const tier = deriveRelationshipTier(rel);
   const ctx = desktopContextMonitor.getSnapshot();
   const days = rel?.activeDays ?? 0;
   const interactions = rel?.interactionCount ?? 0;
+  const pad = (n: number) => String(n).padStart(2, "0");
   return (
     <section className="companion-settings__card">
       <h4>关系与在场感知</h4>
@@ -548,6 +579,35 @@ function RelationshipAndAmbientStatus() {
           {ctx.music?.playing ? `正在听《${ctx.music.track}》` : ""}
         </small>
       ) : null}
+      {reminders.length > 0 ? (
+        <ul className="companion-facts">
+          {reminders.map((r) => {
+            const d = new Date(r.triggerAt);
+            return (
+              <li key={r.id} className="companion-facts__item">
+                <span className="companion-facts__tag companion-facts__tag--schedule">
+                  ⏰ {pad(d.getHours())}:{pad(d.getMinutes())}
+                </span>
+                <span className="companion-facts__text">{r.taskText}</span>
+                {onRemoveReminder ? (
+                  <button
+                    type="button"
+                    className="companion-facts__del"
+                    aria-label="取消这条提醒"
+                    onClick={() => onRemoveReminder(r.id)}
+                  >
+                    ×
+                  </button>
+                ) : null}
+              </li>
+            );
+          })}
+        </ul>
+      ) : (
+        <small className="companion-settings__hint">
+          小贴士：直接对她说「20分钟后提醒我休息」或「下午3点提醒我开会」即可定闹钟。
+        </small>
+      )}
     </section>
   );
 }
