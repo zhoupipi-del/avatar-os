@@ -12,5 +12,23 @@ export default defineConfig({
     // 避免之前 "localhost 只解析 IPv6 而窗口用 IPv4 连接 -> ERR_CONNECTION_REFUSED" 的问题。
     host: "0.0.0.0",
   },
+  build: {
+    chunkSizeWarningLimit: 900,
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (id.includes("node_modules/three") || id.includes("node_modules/@pixiv/three-vrm")) {
+            return "vendor-three-vrm";
+          }
+          if (id.includes("node_modules/@react-three") || id.includes("node_modules/three-stdlib")) {
+            return "vendor-r3f";
+          }
+          if (id.includes("node_modules/react-dom") || id.includes("node_modules/react/")) {
+            return "vendor-react";
+          }
+        },
+      },
+    },
+  },
   envPrefix: ["VITE_", "TAURI_"],
 });

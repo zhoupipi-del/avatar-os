@@ -9,6 +9,13 @@ export interface LlmMessage {
   readonly content: string;
 }
 
+export interface LlmCompleteOptions {
+  /** 附带给多模态视觉大模型的图片 Data URL（如 data:image/jpeg;base64,...） */
+  readonly imageDataUrl?: string;
+  /** 流式增量回调：当从流式输出中解析出 speech 字段增量预览时触发 */
+  readonly onSpeechDelta?: (speechPreview: string) => void;
+}
+
 export interface LlmProvider {
   /** 供应商名（用于日志/调试） */
   readonly name: string;
@@ -24,6 +31,7 @@ export interface LlmProvider {
     userText: string,
     history?: readonly LlmMessage[],
     signal?: AbortSignal,
+    options?: LlmCompleteOptions,
   ): Promise<string>;
 
   /** 健康检查：供应商是否可达（可选，供上层策略使用） */

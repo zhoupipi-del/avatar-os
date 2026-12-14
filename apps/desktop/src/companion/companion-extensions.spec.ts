@@ -21,8 +21,17 @@ import {
   setLatestRelationshipState,
 } from "./date-and-relationship";
 import { buildChatSystemPrompt, buildProactivePersona } from "./persona";
-import { defaultSettingsFromEnv } from "./companion-settings";
+import { CompanionSettingsStore, defaultSettingsFromEnv } from "./companion-settings";
 import { NEUTRAL_RELATIONSHIP } from "@avatar-os/runtime";
+import { splitSpeechIntoClauses, CompanionVoice, type PlayableAudio } from "./cloud-voice";
+import {
+  OpenAICompatibleProvider,
+  consumeSseChatStream,
+  extractStreamingSpeechPreview,
+} from "../avatar/agent/openai-compatible-provider";
+import { readImageFileAsAttachment } from "./vision-companion";
+import { exportVoidPack, importVoidPack } from "./voidpack";
+import type { BrowserTtsController } from "../avatar/agent/browser-tts-controller";
 
 describe("方向 1 & 4：前台在场共情 + 背景音乐识别与律动", () => {
   it("将常见工作/娱乐窗口脱敏归类，绝不原样暴露文档标题", () => {
@@ -257,3 +266,182 @@ describe("方向 3：重要纪念日主动提醒 + 长期关系阶段演进", ()
     }
   });
 });
+
+describe("优先级 1：流式 LLM 增量提取 + 分句流水线 TTS 预合成", () => {
+  it("splitSpeechIntoClauses 对短句保持单段，对长多句按标点切分以便首句快出声", () => {
+    expect(splitSpeechIntoClauses("你好呀")).toEqual(["你好呀"]);
+    const clauses = splitSpeechIntoClauses("今天工作辛苦啦！快去喝杯温水，早点休息吧。");
+    expect(clauses).toEqual(["今天工作辛苦啦！", "快去喝杯温水，早点休息吧。"]);
+  });
+
+  it("CompanionVoice 对长回复并行预合成各分句并无缝连播", async () => {
+    const fetchedInputs: string[] = [];
+    const fetchImpl = vi.fn(async (_url: unknown, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as { input?: string };
+      fetchedInputs.push(body.input ?? "");
+      return new Response(new Blob([new Uint8Array([1, 2, 3])], { type: "audio/mpeg" }), { status: 200 });
+    });
+
+    const createdAudios: Array<{ fire: (t: string) => void }> = [];
+    const createAudio = () => {
+      const listeners: Record<string, Array<() => void>> = {};
+      const a = {
+        volume: 1,
+        play: vi.fn(async () => {}),
+        pause: vi.fn(),
+        addEventListener: (t: string, l: () => void) => {
+          (listeners[t] ??= []).push(l);
+        },
+        fire: (t: string) => (listeners[t] ?? []).forEach((l) => l()),
+      };
+      createdAudios.push(a);
+      return a as unknown as PlayableAudio;
+    };
+
+    const tts = {
+      speak: vi.fn(() => true),
+      cancel: vi.fn(),
+      getStatus: () => ({ available: true, enabled: true, speaking: false, pending: false, voiceName: null, lang: "zh-CN" }),
+      getVoiceParams: () => ({ rate: 1, pitch: 1, volume: 0.8 }),
+    } as unknown as BrowserTtsController;
+
+    const voice = new CompanionVoice({
+      browserTts: tts,
+      getSettings: () => ({
+        voiceMode: "clone",
+        voiceBaseUrl: "https://api.siliconflow.cn/v1",
+        voiceApiKey: "sk-voice",
+        voiceModel: "FunAudioLLM/CosyVoice2-0.5B",
+        voiceId: "speech:me:1",
+      }),
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      createAudio,
+      createObjectUrl: () => "blob:seg",
+      revokeObjectUrl: () => {},
+    });
+
+    const onStart = vi.fn();
+    const onEnd = vi.fn();
+    await voice.speak("今天加班太晚了！快去洗个热水澡好好睡一觉吧。", { onStart, onEnd });
+    // 两个分句在后台并行发起预合成
+    expect(fetchedInputs).toEqual(["今天加班太晚了！", "快去洗个热水澡好好睡一觉吧。"]);
+    expect(createdAudios).toHaveLength(1);
+    createdAudios[0]!.fire("playing");
+    expect(onStart).toHaveBeenCalledOnce();
+    expect(onEnd).not.toHaveBeenCalled();
+
+    // 首句播完自动无缝切入第二句，直到第二句播完才触发 onEnd
+    createdAudios[0]!.fire("ended");
+    await new Promise((r) => setTimeout(r, 10));
+    expect(createdAudios).toHaveLength(2);
+    createdAudios[1]!.fire("playing");
+    createdAudios[1]!.fire("ended");
+    expect(onStart).toHaveBeenCalledOnce();
+    expect(onEnd).toHaveBeenCalledOnce();
+  });
+
+  it("consumeSseChatStream 从 SSE 流中增量解析 speech 字段预览", async () => {
+    expect(extractStreamingSpeechPreview('{"speech":"正在想你')).toBe("正在想你");
+    const chunks = [
+      'data: {"choices":[{"delta":{"content":"{\\"speech\\":\\"你好"}}]}\n\n',
+      'data: {"choices":[{"delta":{"content":"呀，今天心情怎么样？\\",\\"intent\\":{\\"type\\":\\"GREET\\"}}"}}]}\n\n',
+      "data: [DONE]\n\n",
+    ];
+    const enc = new TextEncoder();
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        chunks.forEach((c) => controller.enqueue(enc.encode(c)));
+        controller.close();
+      },
+    });
+    const deltas: string[] = [];
+    const full = await consumeSseChatStream(stream, undefined, (preview) => deltas.push(preview));
+    expect(deltas[0]).toBe("你好");
+    expect(deltas[deltas.length - 1]).toBe("你好呀，今天心情怎么样？");
+    expect(JSON.parse(full).speech).toBe("你好呀，今天心情怎么样？");
+  });
+});
+
+describe("优先级 2：多模态看图（图片读取校验 + Vision 消息结构）", () => {
+  it("readImageFileAsAttachment 校验图片格式并编码为 Data URL", async () => {
+    const file = Object.assign(new Blob([new Uint8Array([137, 80, 78, 71])], { type: "image/png" }), {
+      name: "dinner.png",
+    });
+    const att = await readImageFileAsAttachment(file);
+    expect(att.mimeType).toBe("image/png");
+    expect(att.fileName).toBe("dinner.png");
+    expect(att.dataUrl.startsWith("data:image/png;base64,")).toBe(true);
+
+    const bad = Object.assign(new Blob(["abc"], { type: "text/plain" }), { name: "note.txt" });
+    await expect(readImageFileAsAttachment(bad)).rejects.toThrow("只支持 PNG");
+  });
+
+  it("OpenAICompatibleProvider 在附带 imageDataUrl 时发送多模态 image_url 数组", async () => {
+    let sentBody: Record<string, unknown> = {};
+    const provider = new OpenAICompatibleProvider({
+      baseUrl: "https://api.deepseek.com",
+      apiKey: "sk-test",
+      model: "qwen-vl-plus",
+      fetchImpl: async (_input, init) => {
+        sentBody = JSON.parse(String(init?.body ?? "{}"));
+        return new Response(
+          JSON.stringify({ choices: [{ message: { content: '{"speech":"看起来很好吃！"}' } }] }),
+          { status: 200 },
+        );
+      },
+    });
+    await provider.complete("sys", "看看我吃的什么", [], undefined, {
+      imageDataUrl: "data:image/png;base64,AAAA",
+    });
+    const messages = sentBody.messages as Array<{ role: string; content: unknown }>;
+    const userMsg = messages[messages.length - 1]!;
+    expect(Array.isArray(userMsg.content)).toBe(true);
+    expect(userMsg.content).toEqual([
+      { type: "text", text: "看看我吃的什么" },
+      { type: "image_url", image_url: { url: "data:image/png;base64,AAAA" } },
+    ]);
+  });
+});
+
+describe("优先级 3：.voidpack 加密礼物包导出与导入（防明文泄露 Key + 免重编译送人）", () => {
+  it("加密导出 .voidpack 时二进制中不含明文 sk- Key，导入后完整恢复配置与 VRM 模型并启用锁定", async () => {
+    const settings = {
+      ...defaultSettingsFromEnv(),
+      brainMode: "cloud" as const,
+      cloudApiKey: "sk-super-secret-deepseek-key-99999",
+      voiceApiKey: "sk-super-secret-voice-key-88888",
+      companionName: "阿杰",
+      userNickname: "丫头",
+      personaText: "我是阿杰的数字分身",
+    };
+    const fakeVrm = new Uint8Array([0x67, 0x6c, 0x54, 0x46, 1, 2, 3, 4]);
+    const packed = await exportVoidPack({
+      settings,
+      lockOnImport: true,
+      vrmBytes: fakeVrm,
+      vrmFileName: "ajie.vrm",
+    });
+
+    // 确保打包后的二进制文件中搜不到明文 API Key
+    const rawAscii = new TextDecoder().decode(packed);
+    expect(rawAscii).toContain("VOIDPACK");
+    expect(rawAscii).not.toContain("sk-super-secret-deepseek-key-99999");
+    expect(rawAscii).not.toContain("sk-super-secret-voice-key-88888");
+
+    const unpacked = await importVoidPack(packed);
+    expect(unpacked.manifest.lockOnImport).toBe(true);
+    expect(unpacked.manifest.vrmFileName).toBe("ajie.vrm");
+    expect(unpacked.manifest.settings.cloudApiKey).toBe("sk-super-secret-deepseek-key-99999");
+    expect(unpacked.manifest.settings.companionName).toBe("阿杰");
+    expect(Array.from(unpacked.vrmBytes ?? [])).toEqual(Array.from(fakeVrm));
+
+    // 导入到 CompanionSettingsStore 后自动进入锁定态，且保留导入的配置值
+    const store = new CompanionSettingsStore(defaultSettingsFromEnv(), null, false);
+    expect(store.isLocked()).toBe(false);
+    store.applyGiftSettings(unpacked.manifest.settings, unpacked.manifest.lockOnImport);
+    expect(store.isLocked()).toBe(true);
+    expect(store.get().companionName).toBe("阿杰");
+    expect(store.get().cloudApiKey).toBe("sk-super-secret-deepseek-key-99999");
+  });
+});
+

@@ -34,6 +34,8 @@ export interface AgentBrainInput {
   readonly text: string;
   readonly now?: number;
   readonly signal?: AbortSignal;
+  /** 可选：附带给多模态视觉模型的图片 Data URL（如 data:image/jpeg;base64,...） */
+  readonly imageDataUrl?: string;
 }
 
 export interface AgentBrainOutput {

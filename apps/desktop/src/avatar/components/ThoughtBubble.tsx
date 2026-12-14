@@ -26,6 +26,14 @@ export const ThoughtBubble: React.FC = () => {
         setThought(null);
         return;
       }
+      // 当 3D VRM 智能体（VoidVrmSkin）在线时，speech 与 thinking 由主对话框统一承载，避免双气泡重叠
+      if (
+        (p.kind === "speech" || p.kind === "thinking") &&
+        typeof window !== "undefined" &&
+        Boolean((window as unknown as { __avatarOSAgent?: unknown }).__avatarOSAgent)
+      ) {
+        return;
+      }
       const id = ++counter;
       setThought({ id, emoji: p.emoji ?? "💭", text: p.text ?? "", kind: p.kind });
 

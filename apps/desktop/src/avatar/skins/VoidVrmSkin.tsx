@@ -75,9 +75,10 @@ import { useCompanionSettings } from "../../companion/useCompanionSettings";
 import { CompanionSettingsPanel } from "../../companion/CompanionSettingsPanel";
 import { SessionTimer } from "../../companion/compliance";
 import { memoryStore, type MemoryFact } from "@avatar-os/memory";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { CompanionVoice } from "../../companion/cloud-voice";
 import { SpeechPerformance } from "../../companion/speech-performance";
-import { CompanionSpeechInput, type SpeechInputState } from "../../companion/speech-input";
+import { useVoidCompanionExtras } from "./useVoidCompanionExtras";
 import { AmbientRhythmDriver, ambientRhythmBus } from "../../companion/desktop-context";
 import {
   deriveRelationshipTier,
@@ -113,7 +114,7 @@ import {
 declare global {
   interface Window {
     __avatarOSAgent?: {
-      receiveText(text: string): Promise<unknown>;
+      receiveText(text: string, options?: { readonly imageDataUrl?: string }): Promise<unknown>;
       interrupt(): void;
       snapshot(): unknown;
       clearMemory(): void;
@@ -849,24 +850,24 @@ function VoidModel({
       engine.agentRuntime = agentRuntime;
 
       // 主动陪伴（RuntimeKernel → CognitionEngine → AVATAR_THOUGHT kind=speech）：
-      // 显示在和聊天回复同一个对话框里（不是头顶小气泡），并朗读 + 嘴型 + 记入对话记忆。
+      // 显示在和聊天回复同一个对话框里（ThoughtBubble 在智能体在线时已自动让位），并同步情绪表情 + 朗读 + 嘴型 + 记入对话记忆。
       // 智能体正在思考 / 说话时不插话。
       engine.unbindProactive = kernelEventBus.on("AVATAR_THOUGHT", (p) => {
         if (p.kind !== "speech" || !p.text) return;
-        // 头顶 ThoughtBubble 也订阅了这条事件；下一拍清掉它，避免同一句话显示两遍
-        queueMicrotask(() => kernelEventBus.emit("AVATAR_THOUGHT", { kind: "clear" }));
         if (Date.now() < engine.busyUntil) return;
         engine.busyUntil = Date.now() + estimateSpeechHoldMs(p.text);
         appliedMoodRef.current = null;
         onAgentSpeech(p.text);
-        speakWithBody(engine, p.text);
+        speakWithBody(engine, p.text, () => {
+          applyMoodExpression(engine.expression, moodRef.current);
+        });
         memory.append("assistant", p.text);
         // 主动陪伴说的话也喂给长期记忆提取器，让它一并参与提炼
         memoryExtractor.noteTurn({ role: "assistant", text: p.text, at: Date.now() });
       });
       window.__avatarOSAgent = {
-        receiveText(text: string) {
-          return agentRuntime.receiveText(text);
+        receiveText(text: string, options?: { readonly imageDataUrl?: string }) {
+          return agentRuntime.receiveText(text, options);
         },
         interrupt() {
           agentRuntime.interrupt();
@@ -909,8 +910,7 @@ function VoidModel({
           // Tauri 环境关闭主窗口即退出；浏览器里 window.close 通常无效（非脚本打开的页面），
           // 但作为兜底仍尝试，真正的退出在客户端生效。
           try {
-            const mod = await import("@tauri-apps/api/window");
-            await mod.getCurrentWindow().close();
+            await getCurrentWindow().close();
           } catch {
             try {
               window.close();
@@ -1322,41 +1322,35 @@ export function VoidVrmSkin({ mood }: SkinProps) {
     window.__avatarOSAgent?.interrupt();
   }, []);
 
-  // 双向语音输入（方向 2）：点击麦克风开口即打断当前回复，识别完毕自动发送
-  const [voiceInputState, setVoiceInputState] = useState<SpeechInputState>("idle");
-  const [interimVoiceText, setInterimVoiceText] = useState("");
-  const [voiceNotice, setVoiceNotice] = useState<string | null>(null);
-  const speechInputRef = useRef<CompanionSpeechInput | null>(null);
-  useEffect(() => {
-    const ctrl = new CompanionSpeechInput({
-      getSettings: () => companionSettings.get(),
-      onInterrupt: () => {
-        markUserActivity();
-        window.__avatarOSAgent?.interrupt();
-      },
-      fetchImpl: localFetch,
-    });
-    speechInputRef.current = ctrl;
-    return () => {
-      ctrl.cancel();
-      speechInputRef.current = null;
-    };
-  }, []);
+  const handleApplyGiftVrm = useCallback(
+    (bytes: Uint8Array | null, meta: CustomAvatarMeta | null) => {
+      setModelMeta(meta);
+      setModelNotice(null);
+      applyModel(bytes);
+    },
+    [applyModel],
+  );
 
-  const toggleVoiceInput = useCallback(() => {
-    setVoiceNotice(null);
-    setInterimVoiceText("");
-    void speechInputRef.current?.toggle({
-      onStateChange: setVoiceInputState,
-      onInterim: (t) => setInterimVoiceText(t),
-      onFinal: (t) => {
-        setInterimVoiceText("");
-        markUserActivity();
-        void window.__avatarOSAgent?.receiveText(t);
-      },
-      onError: (msg) => setVoiceNotice(msg),
-    });
-  }, []);
+  const {
+    voiceInputState,
+    interimVoiceText,
+    notice: extraNotice,
+    setNotice: setExtraNotice,
+    visionAttachment,
+    attachImageFile,
+    clearVisionAttachment,
+    exportGiftPack,
+    importGiftPackFile,
+    onStageDragOver,
+    onStageDragLeave,
+    onStageDrop,
+    toggleVoiceInput,
+  } = useVoidCompanionExtras({
+    displayName,
+    onImportVrmFile: importModel,
+    onApplyCustomVrmBytes: handleApplyGiftVrm,
+    onOpenDock: () => setHovering(true),
+  });
 
   // Day15A：演示模式开关（仅控制调试可见性，不碰音频/表情/嘴型算法）
   const showDebug = useAdvancedDebug();
@@ -1409,6 +1403,9 @@ export function VoidVrmSkin({ mood }: SkinProps) {
       onMouseEnter={onStageEnter}
       onMouseMove={hovering ? undefined : onStageEnter}
       onMouseLeave={onStageLeave}
+      onDragOver={onStageDragOver}
+      onDragLeave={onStageDragLeave}
+      onDrop={onStageDrop}
     >
       {showDebug ? (
         <DemoStatusBar
@@ -1474,18 +1471,25 @@ export function VoidVrmSkin({ mood }: SkinProps) {
             连不上大模型，先用固定回复。打开设置点「测试连接」看原因。
           </p>
         ) : null}
-        {voiceNotice ? (
-          <p className="avatar-dock__notice" onClick={() => setVoiceNotice(null)}>
-            {voiceNotice}
+        {extraNotice ? (
+          <p className="avatar-dock__notice" onClick={() => setExtraNotice(null)}>
+            {extraNotice}
+          </p>
+        ) : null}
+        {visionAttachment ? (
+          <p className="avatar-dock__notice" onClick={clearVisionAttachment} title="点击移除待发送的图片">
+            🖼️ 已附带图片「{visionAttachment.fileName}」（回车直接让她看，或点击此处取消）
           </p>
         ) : null}
         <AgentInputOverlay
-          placeholder={`和 ${displayName} 说句话`}
+          placeholder={visionAttachment ? `问问 ${displayName} 这张图…` : `和 ${displayName} 说句话`}
           onActiveChange={setInputActive}
           onInterrupt={interruptReply}
           onToggleVoice={toggleVoiceInput}
           voiceState={voiceInputState}
           interimVoiceText={interimVoiceText}
+          onAttachImage={(f) => void attachImageFile(f)}
+          hasImageAttachment={Boolean(visionAttachment)}
           busy={thinking || Boolean(agentSpeech)}
           leading={
             <button
@@ -1506,8 +1510,10 @@ export function VoidVrmSkin({ mood }: SkinProps) {
             </button>
           }
           onSubmit={async (text) => {
+            const imgUrl = visionAttachment?.dataUrl;
+            clearVisionAttachment();
             markUserActivity();
-            await window.__avatarOSAgent?.receiveText(text);
+            await window.__avatarOSAgent?.receiveText(text, imgUrl ? { imageDataUrl: imgUrl } : undefined);
             markUserActivity();
           }}
         />
@@ -1527,6 +1533,8 @@ export function VoidVrmSkin({ mood }: SkinProps) {
               setLongSession(false);
               sessionTimerRef.current?.reset();
             }}
+            onExportVoidPack={exportGiftPack}
+            onImportVoidPack={importGiftPackFile}
             onPreviewVoice={async (text) => {
               if (!voice) throw new Error("声音模块还没准备好，稍后再试");
               await voice.preview(text);

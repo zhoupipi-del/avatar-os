@@ -15,6 +15,9 @@ export interface AgentInputOverlayProps {
   readonly voiceState?: "idle" | "listening" | "transcribing";
   /** 实时语音识别出的临时文本（自动填入输入框预览） */
   readonly interimVoiceText?: string;
+  /** 多模态看图：选择或粘贴图片附件 */
+  readonly onAttachImage?: (file: File) => void;
+  readonly hasImageAttachment?: boolean;
 }
 
 export function AgentInputOverlay({
@@ -28,11 +31,14 @@ export function AgentInputOverlay({
   onToggleVoice,
   voiceState = "idle",
   interimVoiceText,
+  onAttachImage,
+  hasImageAttachment = false,
 }: AgentInputOverlayProps) {
   const [text, setText] = useState("");
   const [pending, setPending] = useState(false);
   const [focused, setFocused] = useState(false);
   const submission = useRef(0);
+  const imageInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     if (typeof interimVoiceText === "string" && interimVoiceText.length > 0) {
@@ -40,7 +46,7 @@ export function AgentInputOverlay({
     }
   }, [interimVoiceText]);
 
-  const active = focused || pending || voiceState !== "idle" || text.trim().length > 0;
+  const active = focused || pending || voiceState !== "idle" || hasImageAttachment || text.trim().length > 0;
   useEffect(() => {
     onActiveChange?.(active);
   }, [active, onActiveChange]);
@@ -48,7 +54,7 @@ export function AgentInputOverlay({
   async function submit(): Promise<void> {
     const value = text.trim();
 
-    if (!value || disabled) {
+    if ((!value && !hasImageAttachment) || disabled) {
       return;
     }
 
@@ -63,7 +69,7 @@ export function AgentInputOverlay({
     }
   }
 
-  const canSend = !disabled && text.trim().length > 0;
+  const canSend = !disabled && (text.trim().length > 0 || hasImageAttachment);
   const interrupt = () => {
     submission.current += 1;
     setPending(false);
@@ -91,6 +97,22 @@ export function AgentInputOverlay({
         onChange={(event) => {
           setText(event.currentTarget.value);
         }}
+        onPaste={(event) => {
+          if (!onAttachImage) return;
+          const items = event.clipboardData?.items;
+          if (!items) return;
+          for (let i = 0; i < items.length; i++) {
+            const item = items[i];
+            if (item && item.type.startsWith("image/")) {
+              const file = item.getAsFile();
+              if (file) {
+                event.preventDefault();
+                onAttachImage(file);
+                break;
+              }
+            }
+          }
+        }}
         onKeyDown={(event) => {
           if (event.key === "Escape" && onInterrupt && (pending || busy)) {
             event.preventDefault();
@@ -102,6 +124,37 @@ export function AgentInputOverlay({
           }
         }}
       />
+
+      {onAttachImage ? (
+        <>
+          <input
+            ref={imageInputRef}
+            type="file"
+            accept="image/png,image/jpeg,image/webp,image/gif"
+             hidden
+            onChange={(e) => {
+              const f = e.currentTarget.files?.[0];
+              e.currentTarget.value = "";
+              if (f) onAttachImage(f);
+            }}
+          />
+          <button
+            type="button"
+            className={"avatar-agent-input__mic" + (hasImageAttachment ? " is-transcribing" : "")}
+            disabled={disabled}
+            aria-label="发图片给她看"
+            title="发图片或截图给她看（也支持直接拖拽或 Ctrl+V 粘贴图片）"
+            onClick={() => imageInputRef.current?.click()}
+          >
+            <svg viewBox="0 0 20 20" width="15" height="15" aria-hidden="true">
+              <path
+                fill="currentColor"
+                d="M4 3.5A1.5 1.5 0 0 0 2.5 5v10A1.5 1.5 0 0 0 4 16.5h12a1.5 1.5 0 0 0 1.5-1.5V5A1.5 1.5 0 0 0 16 3.5H4zm2.8 3a1.3 1.3 0 1 1 0 2.6 1.3 1.3 0 0 1 0-2.6zm6.5 3.2 2.7 3.8H4l2.4-3 1.8 2.1 5.1-2.9z"
+              />
+            </svg>
+          </button>
+        </>
+      ) : null}
 
       {onToggleVoice ? (
         <button

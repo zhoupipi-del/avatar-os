@@ -1,5 +1,5 @@
 import { withRequestSignal } from "./abortable-request";
-import type { LlmMessage, LlmProvider } from "./llm-provider";
+import type { LlmCompleteOptions, LlmMessage, LlmProvider } from "./llm-provider";
 
 /**
  * OpenAICompatibleProvider —— 云端大模型（OpenAI Chat Completions 兼容接口）
@@ -88,12 +88,20 @@ export class OpenAICompatibleProvider implements LlmProvider {
     userText: string,
     history: readonly LlmMessage[] = [],
     signal?: AbortSignal,
+    options?: LlmCompleteOptions,
   ): Promise<string> {
     const configError = this.configError();
     if (configError) {
       this.lastError = configError;
       throw new Error(configError);
     }
+
+    const userContent: unknown = options?.imageDataUrl
+      ? [
+          { type: "text", text: userText.trim() || "请看看这张图片，用你的性格自然地跟我聊聊它。" },
+          { type: "image_url", image_url: { url: options.imageDataUrl } },
+        ]
+      : userText;
 
     const body: Record<string, unknown> = {
       model: this.model,
@@ -102,7 +110,7 @@ export class OpenAICompatibleProvider implements LlmProvider {
         ...history
           .filter((m) => m.role !== "system" && m.content.trim().length > 0)
           .map((m) => ({ role: m.role, content: m.content })),
-        { role: "user", content: userText },
+        { role: "user", content: userContent },
       ],
       temperature: this.temperature,
       max_tokens: this.maxTokens,
@@ -121,10 +129,19 @@ export class OpenAICompatibleProvider implements LlmProvider {
           signal: requestSignal,
         });
         if (!res.ok) throw new Error(describeHttpError(res.status, await safeText(res)));
+        const contentType = res.headers?.get?.("content-type") ?? "";
+        if (contentType.includes("text/event-stream") && res.body) {
+          const streamed = await consumeSseChatStream(res.body, requestSignal, options?.onSpeechDelta);
+          if (!streamed.trim()) throw new Error("模型返回了空内容");
+          this.lastError = null;
+          return streamed;
+        }
         const data = (await res.json()) as ChatCompletionResponse;
         requestSignal.throwIfAborted();
         const content = data.choices?.[0]?.message?.content ?? "";
         if (!content.trim()) throw new Error(data.error?.message ?? "模型返回了空内容");
+        const preview = extractStreamingSpeechPreview(content);
+        if (preview) options?.onSpeechDelta?.(preview);
         this.lastError = null;
         return content;
       });
@@ -190,4 +207,77 @@ function describeNetworkError(error: unknown): string {
   if (error instanceof Error && error.name === "AbortError") return "请求超时";
   const msg = error instanceof Error ? error.message : String(error);
   return `网络错误：${msg}`;
+}
+
+/**
+ * 从尚未闭合的流式 JSON 片段中增量提取 "speech" 字段文本（例如 `{"speech":"今天辛苦啦` → `"今天辛苦啦"`）。
+ */
+export function extractStreamingSpeechPreview(partialJson: string): string | null {
+  const match = /"speech"\s*:\s*"((?:[^"\\]|\\.)*)/.exec(partialJson);
+  if (!match) return null;
+  try {
+    return JSON.parse(`"${match[1]}"`) as string;
+  } catch {
+    return match[1].replace(/\\n/g, "\n").replace(/\\"/g, '"');
+  }
+}
+
+/**
+ * 消费 OpenAI 兼容 SSE 流（data: {"choices":[{"delta":{"content":"..."}}]}），
+ * 边接收边提取 speech 增量回调给上层，最终返回完整拼接文本。
+ */
+export async function consumeSseChatStream(
+  body: ReadableStream<Uint8Array>,
+  signal?: AbortSignal,
+  onSpeechDelta?: (speechPreview: string) => void,
+): Promise<string> {
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let accumulated = "";
+  let lastPreview = "";
+
+  try {
+    while (true) {
+      signal?.throwIfAborted();
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split(/\r?\n/);
+      buffer = lines.pop() ?? "";
+      for (const rawLine of lines) {
+        const line = rawLine.trim();
+        if (!line.startsWith("data:")) continue;
+        const payload = line.slice(5).trim();
+        if (!payload || payload === "[DONE]") continue;
+        try {
+          const parsed = JSON.parse(payload) as {
+            choices?: ReadonlyArray<{
+              delta?: { content?: string | null };
+              message?: { content?: string | null };
+            }>;
+          };
+          const piece =
+            parsed.choices?.[0]?.delta?.content ??
+            parsed.choices?.[0]?.message?.content ??
+            "";
+          if (piece) {
+            accumulated += piece;
+            if (onSpeechDelta) {
+              const preview = extractStreamingSpeechPreview(accumulated);
+              if (preview && preview !== lastPreview) {
+                lastPreview = preview;
+                onSpeechDelta(preview);
+              }
+            }
+          }
+        } catch {
+          // 忽略非 JSON 心跳行
+        }
+      }
+    }
+    return accumulated;
+  } finally {
+    reader.releaseLock();
+  }
 }

@@ -1,5 +1,5 @@
 import { withRequestSignal } from "./abortable-request";
-import type { LlmMessage, LlmProvider } from "./llm-provider";
+import type { LlmCompleteOptions, LlmMessage, LlmProvider } from "./llm-provider";
 
 export interface OllamaProviderOptions {
   readonly baseUrl?: string;
@@ -59,8 +59,19 @@ export class OllamaProvider implements LlmProvider {
     userText: string,
     history: readonly LlmMessage[] = [],
     signal?: AbortSignal,
+    options?: LlmCompleteOptions,
   ): Promise<string> {
     return withRequestSignal(this.timeoutMs, signal, async (requestSignal) => {
+      const rawBase64 = options?.imageDataUrl
+        ? options.imageDataUrl.replace(/^data:image\/[^;]+;base64,/, "").trim()
+        : "";
+      const userMessage: Record<string, unknown> = {
+        role: "user",
+        content: userText,
+      };
+      if (rawBase64) {
+        userMessage.images = [rawBase64];
+      }
       const response = await this.fetchImpl(
         `${this.baseUrl}/api/chat`,
         {
@@ -80,10 +91,7 @@ export class OllamaProvider implements LlmProvider {
               ...history
                 .filter((m) => m.role !== "system" && m.content.trim().length > 0)
                 .map((m) => ({ role: m.role, content: m.content })),
-              {
-                role: "user",
-                content: userText,
-              },
+              userMessage,
             ],
             options: {
               temperature: 0.2,

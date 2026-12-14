@@ -26,6 +26,45 @@ function joinUrl(base: string, path: string): string {
   return `${base.trim().replace(/\/+$/, "")}/${path.replace(/^\/+/, "")}`;
 }
 
+/**
+ * 分句切分（流式/流水线 TTS 预合成用）：
+ * 对较长回复（≥ 20 字）按句末标点（。！？!?；;\n）切分为短句，首句可控制在 6~18 字内优先合成出声，
+ * 后续分句在播放首句的同时后台并行预合成，大幅降低首字出声延迟（TTFB）。
+ */
+export function splitSpeechIntoClauses(text: string): string[] {
+  const trimmed = text.trim();
+  if (!trimmed) return [];
+  if (trimmed.length < 20) return [trimmed];
+
+  const rawParts = trimmed
+    .split(/(?<=[。！？!?；;\n]+)/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  if (rawParts.length <= 1) {
+    // 若整段话没有句号但很长且有逗号，在第一个合适逗号处切两段
+    const commaIdx = trimmed.slice(6, 24).search(/[，,]/);
+    if (commaIdx >= 0) {
+      const splitAt = 6 + commaIdx + 1;
+      const first = trimmed.slice(0, splitAt).trim();
+      const rest = trimmed.slice(splitAt).trim();
+      if (first && rest) return [first, rest];
+    }
+    return [trimmed];
+  }
+
+  // 合并过短的碎片（< 4 字）到相邻分句，最多切成 4 段避免并发过多
+  const merged: string[] = [];
+  for (const part of rawParts) {
+    if (merged.length > 0 && (part.length < 4 || merged.length >= 4)) {
+      merged[merged.length - 1] += part;
+    } else {
+      merged.push(part);
+    }
+  }
+  return merged;
+}
+
 /** HTTP 错误 → 给人看的中文提示 */
 export function describeVoiceHttpError(status: number, body: string): string {
   const detail = body.replace(/\s+/g, " ").trim().slice(0, 120);
@@ -235,42 +274,77 @@ export class CompanionVoice {
         voice: settings.voiceId,
         fetchImpl: this.deps.fetchImpl,
       });
-      const blob = await client.synthesize(content, { speed: params.rate, signal: abort.signal });
+      const clauses = splitSpeechIntoClauses(content);
+      // 多分句流水线预合成：首句合成完立即出声，后续分句并行预取、无缝连播
+      const blobTasks = clauses.map((clause) => {
+        const p = client.synthesize(clause, { speed: params.rate, signal: abort.signal });
+        p.catch(() => {});
+        return p;
+      });
+
+      const firstBlob = await blobTasks[0]!;
       if (mySeq !== this.seq) return this.status.lastSource ?? "clone";
 
-      const url = (this.deps.createObjectUrl ?? ((b) => URL.createObjectURL(b)))(blob);
-      const audio = (this.deps.createAudio ?? ((u) => new Audio(u) as unknown as PlayableAudio))(url);
-      audio.volume = clamp(params.volume, 0, 1);
-      this.audio = audio;
-      this.url = url;
-      this.attachAudioAnalysis(audio);
-
       let started = false;
-      audio.addEventListener("playing", () => {
-        if (started || mySeq !== this.seq) return;
-        started = true;
-        this.audioPlaying = true;
-        this.resumeAudioCtx();
-        cb.onStart?.();
-      });
-      audio.addEventListener("ended", () => {
-        if (mySeq !== this.seq) return;
-        this.seq += 1;
-        this.audioPlaying = false;
-        this.releaseAudio();
-        this.callbacks = null;
-        cb.onEnd?.();
-      }, { once: true });
-      audio.addEventListener("error", () => {
-        if (mySeq !== this.seq) return;
-        this.seq += 1;
-        this.releaseAudio();
-        this.callbacks = null;
-        this.setSource("clone", "音频播放失败");
-        cb.onEnd?.();
-      }, { once: true });
+      const playSegment = (index: number, blob: Blob): Promise<void> => {
+        return new Promise<void>((resolve, reject) => {
+          if (mySeq !== this.seq) {
+            resolve();
+            return;
+          }
+          this.releaseAudio();
+          const url = (this.deps.createObjectUrl ?? ((b) => URL.createObjectURL(b)))(blob);
+          const audio = (this.deps.createAudio ?? ((u) => new Audio(u) as unknown as PlayableAudio))(url);
+          audio.volume = clamp(params.volume, 0, 1);
+          this.audio = audio;
+          this.url = url;
+          this.attachAudioAnalysis(audio);
 
-      await audio.play();
+          audio.addEventListener("playing", () => {
+            if (mySeq !== this.seq) return;
+            this.audioPlaying = true;
+            this.resumeAudioCtx();
+            if (!started) {
+              started = true;
+              cb.onStart?.();
+            }
+          });
+          audio.addEventListener("ended", () => {
+            if (mySeq !== this.seq) return;
+            const nextTask = blobTasks[index + 1];
+            if (!nextTask) {
+              this.seq += 1;
+              this.audioPlaying = false;
+              this.releaseAudio();
+              this.callbacks = null;
+              cb.onEnd?.();
+              return;
+            }
+            void nextTask
+              .then((nextBlob) => playSegment(index + 1, nextBlob))
+              .catch(() => {
+                if (mySeq !== this.seq) return;
+                this.seq += 1;
+                this.audioPlaying = false;
+                this.releaseAudio();
+                this.callbacks = null;
+                cb.onEnd?.();
+              });
+          }, { once: true });
+          audio.addEventListener("error", () => {
+            if (mySeq !== this.seq) return;
+            this.seq += 1;
+            this.releaseAudio();
+            this.callbacks = null;
+            this.setSource("clone", "音频播放失败");
+            cb.onEnd?.();
+          }, { once: true });
+
+          audio.play().then(resolve, reject);
+        });
+      };
+
+      await playSegment(0, firstBlob);
       if (mySeq !== this.seq) return this.status.lastSource ?? "clone";
       return this.setSource("clone", null);
     } catch (error) {

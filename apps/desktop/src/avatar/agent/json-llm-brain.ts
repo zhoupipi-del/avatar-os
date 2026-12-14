@@ -110,12 +110,20 @@ export class JsonLlmBrain implements StatusReportingBrain {
     try {
       const systemPrompt =
         typeof this.systemPrompt === "function" ? await this.systemPrompt() : this.systemPrompt;
-      const raw = await this.provider.complete(
-        systemPrompt,
-        input.text,
-        this.buildHistory(),
-        input.signal,
-      );
+      const raw = input.imageDataUrl
+        ? await this.provider.complete(
+            systemPrompt,
+            input.text,
+            this.buildHistory(),
+            input.signal,
+            { imageDataUrl: input.imageDataUrl },
+          )
+        : await this.provider.complete(
+            systemPrompt,
+            input.text,
+            this.buildHistory(),
+            input.signal,
+          );
       input.signal?.throwIfAborted();
 
       // JSON 解析失败（无对象 / 语法损坏）→ 回退规则脑

@@ -24,8 +24,13 @@ export class AgentRuntime {
     private readonly body: AgentBodyBridge,
   ) {}
 
-  async receiveText(text: string): Promise<AgentBrainOutput | null> {
-    if (!text.trim()) return null;
+  async receiveText(
+    text: string,
+    options?: { readonly imageDataUrl?: string },
+  ): Promise<AgentBrainOutput | null> {
+    const hasImage = Boolean(options?.imageDataUrl?.trim());
+    const effectiveText = text.trim() || (hasImage ? "看看这张图片" : "");
+    if (!effectiveText) return null;
     const currentSequence = ++this.sequence;
     this.pending?.abort();
     this.body.stop?.();
@@ -33,15 +38,16 @@ export class AgentRuntime {
     this.pending = pending;
 
     this.isThinking = true;
-    this.lastUserText = text;
+    this.lastUserText = effectiveText;
     this.error = null;
     this.body.setThinking?.(true);
 
     try {
       const output = await this.brain.think({
-        text,
+        text: effectiveText,
         now: Date.now(),
         signal: pending.signal,
+        ...(hasImage ? { imageDataUrl: options!.imageDataUrl!.trim() } : {}),
       });
 
       if (currentSequence !== this.sequence) {

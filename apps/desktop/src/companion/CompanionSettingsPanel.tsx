@@ -61,6 +61,9 @@ export interface CompanionSettingsPanelProps {
   readonly showLongSessionHint: boolean;
   /** 用户看过 2 小时提醒后，父级据此重置计时 */
   readonly onAckLongSession?: () => void;
+  /** 导出/导入加密 .voidpack 专属陪伴礼物包（免重编译送人） */
+  readonly onExportVoidPack?: () => Promise<string>;
+  readonly onImportVoidPack?: (file: File) => Promise<string>;
 }
 
 export interface ModelSectionProps {
@@ -83,6 +86,8 @@ export function CompanionSettingsPanel({
   onExit,
   showLongSessionHint,
   onAckLongSession,
+  onExportVoidPack,
+  onImportVoidPack,
 }: CompanionSettingsPanelProps) {
   const s = useCompanionSettings();
   const locked = companionSettings.isLocked();
@@ -286,6 +291,14 @@ export function CompanionSettingsPanel({
 
       <RelationshipAndAmbientStatus />
 
+      {onExportVoidPack || onImportVoidPack ? (
+        <VoidPackGiftSection
+          locked={locked}
+          onExport={onExportVoidPack}
+          onImport={onImportVoidPack}
+        />
+      ) : null}
+
       <section className="companion-settings__card companion-settings__row">
         <span>聊天记忆：{memoryCount} 条</span>
         {confirmClear ? (
@@ -434,6 +447,81 @@ function ComplianceSection({
           </button>
         </div>
       ) : null}
+    </section>
+  );
+}
+
+function VoidPackGiftSection({
+  locked,
+  onExport,
+  onImport,
+}: {
+  locked: boolean;
+  onExport?: () => Promise<string>;
+  onImport?: (file: File) => Promise<string>;
+}) {
+  const [busy, setBusy] = useState(false);
+  const [msg, setMsg] = useState<string | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+
+  async function handleExport() {
+    if (!onExport) return;
+    setBusy(true);
+    setMsg(null);
+    setErr(null);
+    try {
+      setMsg(await onExport());
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleImport(file: File | undefined) {
+    if (!file || !onImport) return;
+    setBusy(true);
+    setMsg(null);
+    setErr(null);
+    try {
+      setMsg(await onImport(file));
+    } catch (e) {
+      setErr(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <section className="companion-settings__card">
+      <h4>专属陪伴礼物包 (.voidpack)</h4>
+      <small className="companion-settings__hint">
+        把调好的形象、声音、人设与加密后的 Key 一键打包成单个 <code>.voidpack</code> 文件，不用重新编译即可送人；也可以直接把 <code>.voidpack</code> 拖进小人窗口导入。
+      </small>
+      <div className="companion-settings__actions">
+        {!locked && onExport ? (
+          <button type="button" disabled={busy} onClick={() => void handleExport()}>
+            {busy ? "正在打包…" : "导出加密礼物包"}
+          </button>
+        ) : null}
+        {onImport ? (
+          <label className="companion-settings__file-btn">
+            <input
+              type="file"
+              accept=".voidpack,application/octet-stream"
+              disabled={busy}
+              onChange={(e) => {
+                const f = e.currentTarget.files?.[0];
+                e.currentTarget.value = "";
+                void handleImport(f);
+              }}
+            />
+            <span>{busy ? "处理中…" : "导入 .voidpack"}</span>
+          </label>
+        ) : null}
+        {msg ? <em>{msg}</em> : null}
+        {err ? <em className="companion-settings__error">{err}</em> : null}
+      </div>
     </section>
   );
 }

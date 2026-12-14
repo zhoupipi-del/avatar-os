@@ -94,6 +94,7 @@ export interface CompanionSettings {
 export type CompanionEnv = Partial<Record<string, string | undefined>>;
 
 const STORAGE_KEY = "avataros:companion-settings:v1";
+const GIFT_LOCK_KEY = "avataros:companion-gift-locked:v1";
 
 /** 锁定时这些字段只认构建期配置，不认本地覆盖 */
 export const LOCKABLE_FIELDS: ReadonlyArray<keyof CompanionSettings> = [
@@ -164,6 +165,7 @@ export class CompanionSettingsStore {
   private overrides: Partial<CompanionSettings>;
   private readonly listeners = new Set<(s: CompanionSettings) => void>();
   private cached: CompanionSettings;
+  private giftLocked = false;
 
   constructor(
     private readonly defaults: CompanionSettings,
@@ -173,6 +175,9 @@ export class CompanionSettingsStore {
     let loaded: Partial<CompanionSettings> | null = null;
     try {
       loaded = storage?.load() ?? null;
+      if (typeof window !== "undefined" && window.localStorage?.getItem(GIFT_LOCK_KEY) === "1") {
+        this.giftLocked = true;
+      }
     } catch {
       loaded = null;
     }
@@ -185,7 +190,21 @@ export class CompanionSettingsStore {
   }
 
   isLocked(): boolean {
-    return this.locked;
+    return this.locked || this.giftLocked;
+  }
+
+  /** 导入 .voidpack 礼物包配置，可选开启界面锁定（隐藏 API Key / 人设 / 声音设置） */
+  applyGiftSettings(settings: Partial<CompanionSettings>, lockUI = true): void {
+    this.giftLocked = lockUI;
+    try {
+      if (typeof window !== "undefined" && window.localStorage) {
+        if (lockUI) window.localStorage.setItem(GIFT_LOCK_KEY, "1");
+        else window.localStorage.removeItem(GIFT_LOCK_KEY);
+      }
+    } catch {
+      // ignore
+    }
+    this.update(settings);
   }
 
   update(patch: Partial<CompanionSettings>): void {
