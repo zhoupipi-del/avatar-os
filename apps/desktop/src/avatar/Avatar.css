@@ -1264,6 +1264,23 @@
   background: var(--c-accent);
   color: #fff;
 }
+.avatar-dock .avatar-agent-input .avatar-agent-input__mic:hover {
+  background: rgba(43, 35, 48, 0.06);
+  color: var(--c-ink);
+}
+.avatar-dock .avatar-agent-input .avatar-agent-input__mic.is-listening {
+  background: rgba(235, 87, 87, 0.16);
+  color: #d93838;
+  animation: avatar-mic-pulse 1.2s ease-in-out infinite;
+}
+.avatar-dock .avatar-agent-input .avatar-agent-input__mic.is-transcribing {
+  color: var(--c-accent);
+  opacity: 0.75;
+}
+@keyframes avatar-mic-pulse {
+  0%, 100% { transform: scale(1); }
+  50% { transform: scale(1.1); }
+}
 .avatar-dock .avatar-agent-input .avatar-agent-input__send:disabled {
   background: var(--c-line);
   color: #b9afbf;

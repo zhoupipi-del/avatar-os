@@ -134,6 +134,31 @@ describe("DesktopWalker", () => {
     await w.frame();
     expect(w.isWalking()).toBe(false);
   });
+
+  it("drops overlapping frame ticks while setPosition IPC is in flight", async () => {
+    let resolveMove: (() => void) | null = null;
+    const moves: Array<[number, number]> = [];
+    const port: WindowPort = {
+      ...fakePort().port,
+      setPosition: (x, y) =>
+        new Promise<void>((resolve) => {
+          moves.push([x, y]);
+          resolveMove = resolve;
+        }),
+    };
+    let t = 1e9;
+    const w = new DesktopWalker({ port, canWalk: () => true, now: () => t, rng: () => 0.99, frameMs: 1e9 });
+    await w.strollNow();
+    t += 33;
+    const first = w.frame();
+    t += 33;
+    // 在上一帧 IPC 尚未完成时重入调用应直接跳过，避免并发积压
+    await w.frame();
+    expect(moves).toHaveLength(1);
+    resolveMove!();
+    await first;
+    w.stop();
+  });
 });
 
 describe("walk cycle", () => {

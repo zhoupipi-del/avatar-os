@@ -10,27 +10,114 @@ fn set_ignore_cursor_events<R: Runtime>(window: WebviewWindow<R>, ignore: bool) 
     window.set_ignore_cursor_events(ignore).map_err(|e| e.to_string())
 }
 
+/// 桌面环境轻感知：读取当前前台窗口标题（用于脱敏归类"写文档/写代码/看视频"等在场共情），
+/// 并扫描可见顶层窗口中是否有正在播放歌曲的音乐播放器标题（用于空闲时跟随音乐轻微律动）。
+#[tauri::command]
+fn get_desktop_context() -> serde_json::Value {
+    #[cfg(windows)]
+    {
+        desktop_context::sample()
+    }
+    #[cfg(not(windows))]
+    {
+        serde_json::json!({
+            "foregroundTitle": "",
+            "musicTitle": serde_json::Value::Null,
+        })
+    }
+}
+
+#[cfg(windows)]
+mod desktop_context {
+    use windows_sys::Win32::Foundation::{BOOL, HWND, LPARAM};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetForegroundWindow, GetWindowTextLengthW, GetWindowTextW, IsWindowVisible,
+    };
+
+    const MUSIC_PLAYERS: [&str; 8] = [
+        "网易云音乐",
+        "QQ音乐",
+        "酷狗音乐",
+        "汽水音乐",
+        "Spotify",
+        "Apple Music",
+        "foobar2000",
+        "MusicBee",
+    ];
+
+    unsafe fn read_window_title(hwnd: HWND) -> String {
+        if hwnd.is_null() {
+            return String::new();
+        }
+        let len = GetWindowTextLengthW(hwnd);
+        if len <= 0 {
+            return String::new();
+        }
+        let cap = (len as usize).min(256) + 1;
+        let mut buf: Vec<u16> = vec![0; cap];
+        let read = GetWindowTextW(hwnd, buf.as_mut_ptr(), cap as i32);
+        if read <= 0 {
+            return String::new();
+        }
+        String::from_utf16_lossy(&buf[..read as usize]).trim().to_string()
+    }
+
+    unsafe extern "system" fn enum_music_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        if IsWindowVisible(hwnd) == 0 {
+            return 1;
+        }
+        let title = read_window_title(hwnd);
+        if title.is_empty() {
+            return 1;
+        }
+        for marker in MUSIC_PLAYERS {
+            if title.contains(marker) && title != marker && (title.contains(" - ") || title.contains(" — ")) {
+                let out = &mut *(lparam as *mut Option<String>);
+                *out = Some(title);
+                return 0; // 找到正在播放曲目的窗口即停止枚举
+            }
+        }
+        1
+    }
+
+    pub fn sample() -> serde_json::Value {
+        unsafe {
+            let fg = read_window_title(GetForegroundWindow());
+            let mut music: Option<String> = None;
+            let _ = EnumWindows(
+                Some(enum_music_proc),
+                (&mut music as *mut Option<String>) as LPARAM,
+            );
+            serde_json::json!({
+                "foregroundTitle": fg,
+                "musicTitle": music,
+            })
+        }
+    }
+}
+
 /// 全局鼠标钩子：用 Windows 低级鼠标钩子(WH_MOUSE_LL)捕获全屏光标坐标，
 /// 通过 Tauri 事件 `global-mousemove` 推给前端，使桌面宠物能响应屏幕任意位置的鼠标移动。
 #[cfg(windows)]
 mod global_mouse {
     use std::os::raw::c_int;
     use std::ptr;
-    use std::sync::Mutex;
     use std::sync::OnceLock;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::time::Instant;
 
     use tauri::Emitter;
     use windows_sys::Win32::Foundation::{LPARAM, LRESULT, POINT, WPARAM};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CallNextHookEx, GetCursorPos, GetMessageW, MSG, PM_REMOVE, SetWindowsHookExW, WH_MOUSE_LL,
+        CallNextHookEx, GetCursorPos, GetMessageW, MSG, SetWindowsHookExW, UnhookWindowsHookEx,
+        WH_MOUSE_LL,
     };
 
     // 仅设置一次，钩子回调线程读取
     static APP: OnceLock<tauri::AppHandle> = OnceLock::new();
-    // 节流：避免高频 mousemove 洪水（约 50fps）
-    static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    // 无锁节流：避免在 WH_MOUSE_LL 钩子内加锁引发系统级鼠标卡顿或 LowLevelHooksTimeout 脱钩（约 50fps）
+    static LAST_EMIT_MS: AtomicU64 = AtomicU64::new(0);
     static ACTIVE: AtomicBool = AtomicBool::new(false);
 
     unsafe extern "system" fn mouse_proc(
@@ -38,16 +125,19 @@ mod global_mouse {
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
+        // Win32 规范：code < 0 必须立即透传给 CallNextHookEx，不做任何处理
+        if code < 0 {
+            return CallNextHookEx(ptr::null_mut(), code, wparam, lparam);
+        }
         // 低级鼠标钩子仅处理 WM_MOUSEMOVE(0x0200)
         if (wparam as u32) == 0x0200 {
             if let Some(app) = APP.get() {
-                let now = Instant::now();
-                let mut guard = LAST.lock().unwrap();
-                let fire = guard
-                    .map_or(true, |t| now.saturating_duration_since(t).as_millis() >= 20);
-                if fire {
-                    *guard = Some(now);
-                    drop(guard);
+                let epoch = EPOCH.get_or_init(Instant::now);
+                // +1 确保 0 仅表示"尚未发射过"
+                let now_ms = (epoch.elapsed().as_millis() as u64).saturating_add(1);
+                let prev_ms = LAST_EMIT_MS.load(Ordering::Relaxed);
+                if prev_ms == 0 || now_ms.saturating_sub(prev_ms) >= 20 {
+                    LAST_EMIT_MS.store(now_ms, Ordering::Relaxed);
                     let mut pt: POINT = std::mem::zeroed();
                     if GetCursorPos(&mut pt) != 0 {
                         let _ = app.emit(
@@ -61,31 +151,32 @@ mod global_mouse {
         CallNextHookEx(ptr::null_mut(), code, wparam, lparam)
     }
 
-    /// 安装全局鼠标钩子并在独立线程跑消息循环（WH_MOUSE_LL 必须在本线程收消息）。
+    /// 在独立线程内安装全局鼠标钩子并运行消息循环（WH_MOUSE_LL 回调由安装它的线程消息泵派发）。
     pub fn start(app: tauri::AppHandle) {
         if ACTIVE.swap(true, Ordering::SeqCst) {
             return;
         }
         let _ = APP.set(app);
-        unsafe {
-            let hook = SetWindowsHookExW(
-                WH_MOUSE_LL,
-                Some(mouse_proc),
-                ptr::null_mut(),
-                0,
-            );
-            if hook.is_null() {
-                eprintln!("[global-mouse] SetWindowsHookExW failed");
-                return;
-            }
-        }
+        let _ = EPOCH.get_or_init(Instant::now);
         std::thread::spawn(|| {
             unsafe {
+                let hook = SetWindowsHookExW(
+                    WH_MOUSE_LL,
+                    Some(mouse_proc),
+                    ptr::null_mut(),
+                    0,
+                );
+                if hook.is_null() {
+                    ACTIVE.store(false, Ordering::SeqCst);
+                    eprintln!("[global-mouse] SetWindowsHookExW failed");
+                    return;
+                }
                 let mut msg: MSG = std::mem::zeroed();
-                // 返回 0 表示 WM_QUIT；正常情况一直阻塞收消息
-                while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) != 0 {
+                // GetMessageW > 0 表示收到正常消息；0 为 WM_QUIT，-1 为错误
+                while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
                     // 低级鼠标钩子消息在此线程投递，无需 Translate/Dispatch
                 }
+                let _ = UnhookWindowsHookEx(hook);
             }
         });
     }
@@ -200,7 +291,10 @@ fn main() {
         // 不在 Ollama 默认 CORS 白名单里，WebView 直接 fetch 会被拦截
         .plugin(tauri_plugin_http::init())
         .plugin(tauri_plugin_autostart::init(MacosLauncher::LaunchAgent, None))
-        .invoke_handler(tauri::generate_handler![set_ignore_cursor_events])
+        .invoke_handler(tauri::generate_handler![
+            set_ignore_cursor_events,
+            get_desktop_context
+        ])
         .setup(|app| {
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window.set_always_on_top(true);

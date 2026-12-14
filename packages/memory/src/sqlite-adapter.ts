@@ -48,6 +48,9 @@ export class SQLiteStorageAdapter implements StorageAdapter {
            timestamp INTEGER NOT NULL
          )`,
       );
+      await this.db.execute(
+        `CREATE INDEX IF NOT EXISTS idx_lifecycle_event_ts ON lifecycle_event (timestamp DESC)`,
+      );
       // 长期记忆事实表：category + text 作为业务唯一键（冲突更新只改 updated_at）。
       await this.db.execute(
         `CREATE TABLE IF NOT EXISTS memory_fact (
@@ -81,11 +84,13 @@ export class SQLiteStorageAdapter implements StorageAdapter {
     );
   }
 
-  public async getAllLifecycleEvents(): Promise<LifecycleEventRecord[]> {
+  public async getAllLifecycleEvents(limit = 200): Promise<LifecycleEventRecord[]> {
     const db = this.ensure();
+    const safeLimit = Math.max(1, Math.min(5000, Math.floor(limit)));
     const rows = await db.select<LifecycleEventRecord[]>(
       `SELECT id, event_type AS eventType, payload, importance_score AS importanceScore, timestamp
-         FROM lifecycle_event ORDER BY timestamp DESC`,
+         FROM lifecycle_event ORDER BY timestamp DESC LIMIT $1`,
+      [safeLimit],
     );
     return rows.map((r) => ({
       id: r.id,

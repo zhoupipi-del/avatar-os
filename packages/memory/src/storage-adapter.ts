@@ -39,7 +39,7 @@ export interface MemoryFactRecord {
 export interface StorageAdapter {
   init(): Promise<void>;
   insertLifecycleEvent(event: LifecycleEventRecord): Promise<void>;
-  getAllLifecycleEvents(): Promise<LifecycleEventRecord[]>;
+  getAllLifecycleEvents(limit?: number): Promise<LifecycleEventRecord[]>;
   upsertUserProfile(rec: UserProfileRecord): Promise<void>;
   getUserProfile(key: string): Promise<UserProfileRecord | null>;
   getAllUserProfile(): Promise<UserProfileRecord[]>;
@@ -93,13 +93,21 @@ export class LocalStorageAdapter implements StorageAdapter {
     window.localStorage.setItem(FACT_KEY, JSON.stringify(this.facts));
   }
 
+  private static readonly MAX_STORED_EVENTS = 500;
+
   public async insertLifecycleEvent(event: LifecycleEventRecord): Promise<void> {
     const row: LifecycleEventRecord = { ...event, id: this.nextId++ };
     this.events.push(row);
+    if (this.events.length > LocalStorageAdapter.MAX_STORED_EVENTS) {
+      this.events.splice(0, this.events.length - LocalStorageAdapter.MAX_STORED_EVENTS);
+    }
     this.persist();
   }
 
-  public async getAllLifecycleEvents(): Promise<LifecycleEventRecord[]> {
+  public async getAllLifecycleEvents(limit?: number): Promise<LifecycleEventRecord[]> {
+    if (typeof limit === "number" && limit > 0) {
+      return [...this.events].sort((a, b) => b.timestamp - a.timestamp).slice(0, limit);
+    }
     return [...this.events];
   }
 
@@ -172,7 +180,10 @@ export class MemoryOnlyAdapter implements StorageAdapter {
   public async insertLifecycleEvent(event: LifecycleEventRecord): Promise<void> {
     this.events.push({ ...event, id: this.nextId++ });
   }
-  public async getAllLifecycleEvents(): Promise<LifecycleEventRecord[]> {
+  public async getAllLifecycleEvents(limit?: number): Promise<LifecycleEventRecord[]> {
+    if (typeof limit === "number" && limit > 0) {
+      return [...this.events].sort((a, b) => b.timestamp - a.timestamp).slice(0, limit);
+    }
     return [...this.events];
   }
   public async upsertUserProfile(rec: UserProfileRecord): Promise<void> {

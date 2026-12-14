@@ -1,18 +1,13 @@
 import { describe, expect, test } from "vitest";
 import { buildChatSystemPrompt } from "./persona";
-import type { CompanionSettings } from "./companion-settings";
+import { defaultSettingsFromEnv, type CompanionSettings } from "./companion-settings";
 
 const base: CompanionSettings = {
+  ...defaultSettingsFromEnv(),
   brainMode: "rule",
   companionName: "VOID",
   userNickname: "",
   personaText: "",
-  cloudPreset: "deepseek",
-  cloudBaseUrl: "",
-  cloudApiKey: "",
-  cloudModel: "",
-  ollamaEndpoint: "",
-  ollamaModel: "",
 };
 
 describe("buildChatSystemPrompt 记忆注入（需求 1c）", () => {

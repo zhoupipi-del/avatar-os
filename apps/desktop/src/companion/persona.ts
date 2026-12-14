@@ -6,6 +6,13 @@
  */
 import { describeCustomMotionsForPrompt } from "../avatar/custom-motions";
 import type { CompanionSettings } from "./companion-settings";
+import { desktopContextMonitor, formatDesktopContextForPrompt } from "./desktop-context";
+import {
+  findTodaySpecialDates,
+  formatRelationshipTierForPrompt,
+  formatTodaySpecialDatesForPrompt,
+  getLatestRelationshipState,
+} from "./date-and-relationship";
 
 // Vite eager glob：文件不存在时得到空对象（persona.local.md 是可选的私人文件）
 const localFiles = import.meta.glob("./persona.local.md", { query: "?raw", import: "default", eager: true }) as Record<string, string>;
@@ -90,19 +97,38 @@ export function buildChatSystemPrompt(
         "自然地用这些记忆接话：不要每句都提，更不要像背书一样把几条全搬出来；只在合适的时候，自然地带出一两句。",
       ].join("\n"),
     );
+    const specialToday = findTodaySpecialDates(memoryLines, now);
+    if (specialToday.length > 0) {
+      sections.push(formatTodaySpecialDatesForPrompt(specialToday));
+    }
   }
+
+  const relSection = formatRelationshipTierForPrompt(getLatestRelationshipState());
+  if (relSection) sections.push(relSection);
+
+  const ctxSection = formatDesktopContextForPrompt(desktopContextMonitor.getSnapshot());
+  if (ctxSection) sections.push(ctxSection);
 
   sections.push(COMPANION_GROUND_RULES, CHAT_FORMAT, describeCustomMotionsForPrompt());
   return sections.filter(Boolean).join("\n\n");
 }
 
 /** 主动陪伴（RuntimeKernel → CognitionEngine）的人设开头；格式要求由 CognitionEngine 追加 */
-export function buildProactivePersona(settings: CompanionSettings, now = new Date(), persona = resolvePersonaText(settings)): string {
+export function buildProactivePersona(
+  settings: CompanionSettings,
+  now = new Date(),
+  persona = resolvePersonaText(settings),
+  memoryLines?: string[],
+): string {
+  const todayDates = memoryLines ? findTodaySpecialDates(memoryLines, now) : [];
   return [
     persona,
     ...identityLines(settings),
     `现在是 ${describeNow(now)}。她有一阵子没理你了，你想主动跟她说句话：`,
     "可以是关心（喝水、休息、吃饭、早点睡）、分享、撒娇或接着之前聊过的事，要自然、简短（不超过 40 字），不要每次都一样。",
+    todayDates.length > 0 ? formatTodaySpecialDatesForPrompt(todayDates) : "",
+    formatRelationshipTierForPrompt(getLatestRelationshipState()),
+    formatDesktopContextForPrompt(desktopContextMonitor.getSnapshot()),
     COMPANION_GROUND_RULES,
   ]
     .filter(Boolean)

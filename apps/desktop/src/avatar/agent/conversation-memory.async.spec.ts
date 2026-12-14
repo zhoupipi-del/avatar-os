@@ -59,8 +59,7 @@ describe("TauriConversationStorage (需求 1a: SQLite 全量落盘 + 迁移)", (
 
   test("首启迁移：SQLite 空 + localStorage 有旧记录 → 导入并清除旧键", async () => {
     const store: Record<string, string> = {};
-    // @ts-expect-error 测试侧注入 window.localStorage 桩
-    globalThis.window = {
+    (globalThis as unknown as { window: { localStorage: Storage } }).window = {
       localStorage: {
         getItem: (k: string) => store[k] ?? null,
         setItem: (k: string, v: string) => {
@@ -69,7 +68,7 @@ describe("TauriConversationStorage (需求 1a: SQLite 全量落盘 + 迁移)", (
         removeItem: (k: string) => {
           delete store[k];
         },
-      },
+      } as unknown as Storage,
     };
     store["avataros:conversation:v1"] = JSON.stringify([
       { role: "user", text: "旧记录还在", at: 100 },

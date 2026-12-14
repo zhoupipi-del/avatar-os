@@ -25,6 +25,8 @@ import {
   hasSeenFirstUseHint,
   markFirstUseHintSeen,
 } from "./compliance";
+import { deriveRelationshipTier, getLatestRelationshipState } from "./date-and-relationship";
+import { desktopContextMonitor } from "./desktop-context";
 
 /** 事实分类 → 中文标签（"她记得的事"列表里用） */
 const CATEGORY_LABELS: Record<FactCategory, string> = {
@@ -257,7 +259,7 @@ export function CompanionSettingsPanel({
             checked={s.idleActivityEnabled}
             onChange={(e) => update({ idleActivityEnabled: e.currentTarget.checked })}
           />
-          <span>闲着时在桌面上走走、偶尔做招牌动作</span>
+          <span>闲着时在桌面上走走、做招牌动作、听歌时跟着轻轻点头</span>
         </label>
         <label className="companion-settings__field">
           <span>最多每</span>
@@ -281,6 +283,8 @@ export function CompanionSettingsPanel({
           </span>
         </label>
       </section>
+
+      <RelationshipAndAmbientStatus />
 
       <section className="companion-settings__card companion-settings__row">
         <span>聊天记忆：{memoryCount} 条</span>
@@ -429,6 +433,32 @@ function ComplianceSection({
             退出
           </button>
         </div>
+      ) : null}
+    </section>
+  );
+}
+
+function RelationshipAndAmbientStatus() {
+  const rel = getLatestRelationshipState();
+  const tier = deriveRelationshipTier(rel);
+  const ctx = desktopContextMonitor.getSnapshot();
+  const days = rel?.activeDays ?? 0;
+  const interactions = rel?.interactionCount ?? 0;
+  return (
+    <section className="companion-settings__card">
+      <h4>关系与在场感知</h4>
+      <small className="companion-settings__hint">
+        当前关系阶段：<strong>{tier.label}</strong>
+        {days > 0 ? ` · 已相伴 ${days} 天` : ""}
+        {interactions > 0 ? ` · 互动 ${interactions} 次` : ""}
+      </small>
+      {ctx?.activity || ctx?.music?.playing ? (
+        <small className="companion-settings__hint">
+          当前感知：
+          {ctx.activity ? `正在${ctx.activity.label}` : ""}
+          {ctx.activity && ctx.music?.playing ? " · " : ""}
+          {ctx.music?.playing ? `正在听《${ctx.music.track}》` : ""}
+        </small>
       ) : null}
     </section>
   );

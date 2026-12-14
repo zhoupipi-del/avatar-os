@@ -118,6 +118,7 @@ export class DesktopWalker {
   private nextAt: number;
   private walking: { plan: WalkPlan; x: number; speed: number; last: number } | null = null;
   private busy = false;
+  private frameInFlight = false;
 
   constructor(private readonly opts: DesktopWalkerOptions) {
     this.rng = opts.rng ?? Math.random;
@@ -164,6 +165,7 @@ export class DesktopWalker {
 
   /** 走一帧（测试可直接调用） */
   async frame(): Promise<void> {
+    if (this.frameInFlight) return;
     const w = this.walking;
     if (!w) return;
     if (!this.opts.canWalk()) {
@@ -175,12 +177,16 @@ export class DesktopWalker {
     w.last = t;
     const r = stepToward(w.x, w.plan.toX, w.speed, dt);
     w.x = r.x;
+    this.frameInFlight = true;
     try {
       await this.opts.port.setPosition(Math.round(r.x), w.plan.y);
     } catch {
       this.halt();
       return;
+    } finally {
+      this.frameInFlight = false;
     }
+    if (this.walking !== w) return;
     if (r.arrived) {
       this.halt();
       this.nextAt = this.now() + nextStrollDelayMs(this.rng);
@@ -218,6 +224,7 @@ export class DesktopWalker {
   private halt(): void {
     if (this.frameTimer) clearInterval(this.frameTimer);
     this.frameTimer = null;
+    this.frameInFlight = false;
     this.walking = null;
     this.bus.walking = false;
     this.bus.direction = 0;

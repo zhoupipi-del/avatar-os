@@ -48,6 +48,12 @@
         },
         {
           "url": "https://api.siliconflow.cn/*"
+        },
+        {
+          "url": "https://api.openai.com/*"
+        },
+        {
+          "url": "https://*/*"
         }
       ]
     }

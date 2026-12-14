@@ -84,7 +84,7 @@ export class MemoryStore {
   public async init(): Promise<void> {
     await this.adapter.init();
     const profileCount = (await this.adapter.getAllUserProfile()).length;
-    const events = await this.adapter.getAllLifecycleEvents();
+    const events = await this.adapter.getAllLifecycleEvents(200);
     this.lastEventTs = events.length
       ? events.reduce((m, e) => Math.max(m, e.timestamp), 0)
       : null;

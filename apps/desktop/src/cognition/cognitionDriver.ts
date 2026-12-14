@@ -13,6 +13,7 @@
 // ============================================================
 
 import { CognitionEngine } from "@avatar-os/cognition";
+import { memoryStore } from "@avatar-os/memory";
 import { AgentSandbox, avatarFSM, driveEngine } from "@avatar-os/runtime";
 import type { CognitionDriver, StimulusInput } from "@avatar-os/runtime";
 import { localFetch } from "../platform/local-fetch";
@@ -26,13 +27,20 @@ import { recentConversationLines } from "../companion/conversation-store";
  * 返回的对象可直接喂给 RuntimeKernel 的 `cognition` 字段。
  */
 export function createCognitionDriver(): CognitionDriver {
+  let cachedFactLines: string[] = [];
   const provider = new CompanionKernelProvider(companionSettings, localFetch);
   const engine = new CognitionEngine(AgentSandbox, provider, {
-    persona: () => buildProactivePersona(companionSettings.get()),
+    persona: () => buildProactivePersona(companionSettings.get(), new Date(), undefined, cachedFactLines),
   });
 
   return {
     async stimulate(input: StimulusInput): Promise<void> {
+      try {
+        const activeFacts = await memoryStore.listActiveFacts();
+        cachedFactLines = activeFacts.map((f) => f.text);
+      } catch {
+        cachedFactLines = [];
+      }
       const mood = avatarFSM.getMood().current;
       const state = driveEngine.getState();
       const name = companionSettings.get().companionName.trim() || "我";

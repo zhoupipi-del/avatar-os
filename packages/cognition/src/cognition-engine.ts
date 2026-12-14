@@ -42,13 +42,13 @@ export interface SandboxLike {
 
 export interface CognitionEngineOptions {
   /**
-   * 人设开头（替换默认「二狗子」桌宠设定）。每次思考时现算，可带当前时间。
+   * 人设开头（替换默认 VOID 伙伴设定）。每次思考时现算，可带当前时间。
    * JSON 格式要求与状态行仍由引擎追加，保证结构化输出契约不变。
    */
   persona?: () => string;
 }
 
-const DEFAULT_PERSONA = "你是桌面上一个名叫「二狗子」的萌系桌面宠物，性格接地气、话不多但到位。";
+const DEFAULT_PERSONA = "你是桌面上的数字生命体伙伴 VOID，性格温暖自然、话不多但真诚到位。";
 
 export class CognitionEngine {
   private isThinking = false;

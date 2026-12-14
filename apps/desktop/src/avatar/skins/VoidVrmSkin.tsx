@@ -77,6 +77,15 @@ import { SessionTimer } from "../../companion/compliance";
 import { memoryStore, type MemoryFact } from "@avatar-os/memory";
 import { CompanionVoice } from "../../companion/cloud-voice";
 import { SpeechPerformance } from "../../companion/speech-performance";
+import { CompanionSpeechInput, type SpeechInputState } from "../../companion/speech-input";
+import { AmbientRhythmDriver, ambientRhythmBus } from "../../companion/desktop-context";
+import {
+  deriveRelationshipTier,
+  findTodaySpecialDates,
+  getLatestRelationshipState,
+  hasGreetedSpecialDateToday,
+  markSpecialDateGreetedToday,
+} from "../../companion/date-and-relationship";
 import { AudioLipSyncDriver } from "../agent/audio-lip-sync";
 import { MemoryExtractor } from "../agent/memory-extractor";
 import {
@@ -424,8 +433,11 @@ function startIdleActivity(
     eng.walker.start();
   }
 
-  // 招牌动作：空闲时每 6–15 分钟可能做一次（只挑 idleWeight > 0 的）
-  const nextDelay = () => Math.round((6 + Math.random() * 9) * 60_000);
+  // 招牌动作：空闲时每 6–15 分钟可能做一次（只挑 idleWeight > 0 的）；关系越深厚，间隔越短、越愿意做亲昵动作
+  const nextDelay = () => {
+    const boost = deriveRelationshipTier(getLatestRelationshipState()).idleMotionMultiplier;
+    return Math.round(((6 + Math.random() * 9) * 60_000) / Math.max(1, boost));
+  };
   let nextMotionAt = Date.now() + nextDelay();
   const motionTimer = window.setInterval(() => {
     if (Date.now() < nextMotionAt) return;
@@ -486,6 +498,8 @@ function VoidModel({
   const [vrm, setVrm] = useState<import("@pixiv/three-vrm").VRM | null>(null);
   const containerRef = useRef<THREE.Group>(null);
   const stabilityElapsedRef = useRef(0);
+  const idleDeltaAccumRef = useRef(0);
+  const ambientRhythmRef = useRef(new AmbientRhythmDriver());
   const activeVoidMotionRef = useRef<string>("IDLE");
   const [frame, setFrame] = useState<VrmFrameTransform | null>(null);
   // 生命状态 mood：用 ref 供轮询读取，避免重装引擎
@@ -911,6 +925,26 @@ function VoidModel({
       customMotionRegistry.motions = customMotionsLoaded;
       engine.stopIdleActivity = startIdleActivity(engine, () => moodRef.current, activeVoidMotionRef);
 
+      // 10. 重要纪念日每日首启主动守护（方向 3）：今天若匹配记忆里的生日/纪念日，主动开心庆祝并提醒
+      void memoryStore.listActiveFacts().then((facts) => {
+        if (cancelled) return;
+        const s = companionSettings.get();
+        if (!s.proactiveEnabled || hasGreetedSpecialDateToday()) return;
+        const matched = findTodaySpecialDates(facts.map((f) => f.text));
+        if (matched.length === 0) return;
+        markSpecialDateGreetedToday();
+        window.setTimeout(() => {
+          if (cancelled || Date.now() < engine.busyUntil) return;
+          const nick = s.userNickname.trim();
+          const prefix = nick ? `${nick}，` : "";
+          const celebration = `${prefix}今天是个特别的日子（${matched[0]}），我都替你记着呢！`;
+          agentBody.setEmotion({ type: "happy", intensity: 0.9 });
+          agentBody.playIntent({ type: "BOUNCE_HAPPY", intensity: 0.9 });
+          agentBody.speakText(celebration);
+          memory.append("assistant", celebration);
+        }, 3500);
+      });
+
       // 8. DEV-only V2 Stability Gate（只传真实可提炼项，不伪造 body ids）
       if (import.meta.env.DEV) {
         const gateInput = {
@@ -1012,7 +1046,25 @@ function VoidModel({
     const eng = engineRef.current;
     if (!eng || !eng.vrm) return;
 
-    const delta = sanitizeFrameDelta(rawDelta);
+    // 静默待机降频：无走路、无音乐律动、无说话、无特殊动作且非忙碌期时，将骨骼/SpringBone 解算节流至 ~30Hz，
+    // 在 120Hz/144Hz/240Hz 高刷屏下显著降低常驻桌面的 CPU/GPU 空转开销；一旦互动、听歌律动或说话立即恢复满帧。
+    const isIdlePose =
+      !locomotionBus.walking &&
+      !eng.performance?.isActive() &&
+      activeVoidMotionRef.current === "IDLE" &&
+      Date.now() >= eng.busyUntil;
+    const isQuietIdle = isIdlePose && !ambientRhythmBus.active;
+    let stepDelta = rawDelta;
+    if (isQuietIdle) {
+      idleDeltaAccumRef.current += rawDelta;
+      if (idleDeltaAccumRef.current < 1 / 30) return;
+      stepDelta = idleDeltaAccumRef.current;
+      idleDeltaAccumRef.current = 0;
+    } else {
+      idleDeltaAccumRef.current = 0;
+    }
+
+    const delta = sanitizeFrameDelta(stepDelta);
 
     // 1. 撤销上一帧程序化 LookAt 叠加，再撤销上一帧走路步态（与叠加顺序相反）
     eng.gaze.clear(eng.vrm);
@@ -1037,7 +1089,11 @@ function VoidModel({
     // 3. 在动画姿态之后叠加 Head/Neck/Spine LookAt
     eng.gaze.apply(eng.vrm, { x: gazeBus.x, y: gazeBus.y }, delta, activeVoidMotionRef.current);
 
-    // 3b. headTilt（Z 轴 roll，与 gaze 的 X/Y 不同轴，canWrite 闸门保留）
+    // 3b. headTilt（Z 轴 roll，与 gaze 的 X/Y 不同轴，canWrite 闸门保留；空闲听歌时叠加柔和音乐节拍律动）
+    const musicTiltDeg = ambientRhythmRef.current.update(
+      ambientRhythmBus.active && isIdlePose && companionSettings.get().idleActivityEnabled,
+      delta,
+    );
     const head = eng.vrm.humanoid.getNormalizedBoneNode("head");
     if (head) {
       const tiltAllowed =
@@ -1046,7 +1102,7 @@ function VoidModel({
           "headTilt",
         ) === "ALLOW";
       if (tiltAllowed) {
-        const tiltRad = THREE.MathUtils.degToRad(gazeBus.headTilt ?? 0);
+        const tiltRad = THREE.MathUtils.degToRad((gazeBus.headTilt ?? 0) + musicTiltDeg);
         head.rotation.z = THREE.MathUtils.lerp(head.rotation.z, tiltRad, 0.12);
       }
     }
@@ -1266,6 +1322,42 @@ export function VoidVrmSkin({ mood }: SkinProps) {
     window.__avatarOSAgent?.interrupt();
   }, []);
 
+  // 双向语音输入（方向 2）：点击麦克风开口即打断当前回复，识别完毕自动发送
+  const [voiceInputState, setVoiceInputState] = useState<SpeechInputState>("idle");
+  const [interimVoiceText, setInterimVoiceText] = useState("");
+  const [voiceNotice, setVoiceNotice] = useState<string | null>(null);
+  const speechInputRef = useRef<CompanionSpeechInput | null>(null);
+  useEffect(() => {
+    const ctrl = new CompanionSpeechInput({
+      getSettings: () => companionSettings.get(),
+      onInterrupt: () => {
+        markUserActivity();
+        window.__avatarOSAgent?.interrupt();
+      },
+      fetchImpl: localFetch,
+    });
+    speechInputRef.current = ctrl;
+    return () => {
+      ctrl.cancel();
+      speechInputRef.current = null;
+    };
+  }, []);
+
+  const toggleVoiceInput = useCallback(() => {
+    setVoiceNotice(null);
+    setInterimVoiceText("");
+    void speechInputRef.current?.toggle({
+      onStateChange: setVoiceInputState,
+      onInterim: (t) => setInterimVoiceText(t),
+      onFinal: (t) => {
+        setInterimVoiceText("");
+        markUserActivity();
+        void window.__avatarOSAgent?.receiveText(t);
+      },
+      onError: (msg) => setVoiceNotice(msg),
+    });
+  }, []);
+
   // Day15A：演示模式开关（仅控制调试可见性，不碰音频/表情/嘴型算法）
   const showDebug = useAdvancedDebug();
   const [brainReady, setBrainReady] = useState(false);
@@ -1284,6 +1376,16 @@ export function VoidVrmSkin({ mood }: SkinProps) {
         : "大脑：探测中";
   const ttsAvailable = !!tts && tts.getStatus().available;
   const lipAvailable = !!lipProbe && lipProbe.available;
+
+  // 窗口隐藏（如托盘点击隐藏）时暂停 WebGL 帧循环，后台零 GPU 占用
+  const [docHidden, setDocHidden] = useState(
+    () => typeof document !== "undefined" && document.visibilityState === "hidden",
+  );
+  useEffect(() => {
+    const onVis = () => setDocHidden(document.visibilityState === "hidden");
+    document.addEventListener("visibilitychange", onVis);
+    return () => document.removeEventListener("visibilitychange", onVis);
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -1320,6 +1422,8 @@ export function VoidVrmSkin({ mood }: SkinProps) {
         />
       ) : null}
       <Canvas
+        frameloop={docHidden ? "never" : "always"}
+        dpr={[1, 1.5]}
         camera={{ position: [0, VOID_AVATAR_PROFILE.fitHeight * 0.3, 5], fov: 35 }}
         gl={{ alpha: true, antialias: true, premultipliedAlpha: false }}
         style={{ width: "100%", height: "100%", background: "transparent" }}
@@ -1370,10 +1474,18 @@ export function VoidVrmSkin({ mood }: SkinProps) {
             连不上大模型，先用固定回复。打开设置点「测试连接」看原因。
           </p>
         ) : null}
+        {voiceNotice ? (
+          <p className="avatar-dock__notice" onClick={() => setVoiceNotice(null)}>
+            {voiceNotice}
+          </p>
+        ) : null}
         <AgentInputOverlay
           placeholder={`和 ${displayName} 说句话`}
           onActiveChange={setInputActive}
           onInterrupt={interruptReply}
+          onToggleVoice={toggleVoiceInput}
+          voiceState={voiceInputState}
+          interimVoiceText={interimVoiceText}
           busy={thinking || Boolean(agentSpeech)}
           leading={
             <button

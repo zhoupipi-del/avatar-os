@@ -90,7 +90,7 @@ export class CompanionBrain implements StatusReportingBrain {
   }
 
   /** 把本轮 user/assistant 两个回合回调出去（如喂给长期记忆提取器）。无文本则不回调。 */
-  private emitTurns(userText: string, assistantText: string, at: number): void {
+  private emitTurns(userText: string, assistantText: string, at: number = Date.now()): void {
     if (!this.options.onTurn) return;
     if (userText) this.options.onTurn({ role: "user", text: userText, at });
     if (assistantText) this.options.onTurn({ role: "assistant", text: assistantText, at });

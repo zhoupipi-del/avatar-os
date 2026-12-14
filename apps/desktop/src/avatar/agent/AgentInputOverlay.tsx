@@ -8,8 +8,13 @@ export interface AgentInputOverlayProps {
   readonly busy?: boolean;
   /** 输入框左侧的附加按钮（如设置） */
   readonly leading?: ReactNode;
-  /** 输入框获得焦点 / 有未发送的文字 / 正在发送时为 true（外层据此保持输入栏不隐藏） */
+  /** 输入框获得焦点 / 有未发送的文字 / 正在发送或录音时为 true（外层据此保持输入栏不隐藏） */
   readonly onActiveChange?: (active: boolean) => void;
+  /** 语音输入：点击开始说话（同时自动打断上一轮），再点结束并发送 */
+  readonly onToggleVoice?: () => void;
+  readonly voiceState?: "idle" | "listening" | "transcribing";
+  /** 实时语音识别出的临时文本（自动填入输入框预览） */
+  readonly interimVoiceText?: string;
 }
 
 export function AgentInputOverlay({
@@ -20,13 +25,22 @@ export function AgentInputOverlay({
   busy = false,
   leading,
   onActiveChange,
+  onToggleVoice,
+  voiceState = "idle",
+  interimVoiceText,
 }: AgentInputOverlayProps) {
   const [text, setText] = useState("");
   const [pending, setPending] = useState(false);
   const [focused, setFocused] = useState(false);
   const submission = useRef(0);
 
-  const active = focused || pending || text.trim().length > 0;
+  useEffect(() => {
+    if (typeof interimVoiceText === "string" && interimVoiceText.length > 0) {
+      setText(interimVoiceText);
+    }
+  }, [interimVoiceText]);
+
+  const active = focused || pending || voiceState !== "idle" || text.trim().length > 0;
   useEffect(() => {
     onActiveChange?.(active);
   }, [active, onActiveChange]);
@@ -61,8 +75,16 @@ export function AgentInputOverlay({
       {leading}
       <input
         value={text}
-        disabled={disabled}
-        placeholder={pending ? "可以继续输入，打断上一轮…" : placeholder}
+        disabled={disabled || voiceState === "transcribing"}
+        placeholder={
+          voiceState === "listening"
+            ? "正在听你说，点麦克风结束并发送…"
+            : voiceState === "transcribing"
+              ? "正在识别语音…"
+              : pending
+                ? "可以继续输入，打断上一轮…"
+                : placeholder
+        }
         aria-label={placeholder}
         onFocus={() => setFocused(true)}
         onBlur={() => setFocused(false)}
@@ -80,6 +102,33 @@ export function AgentInputOverlay({
           }
         }}
       />
+
+      {onToggleVoice ? (
+        <button
+          type="button"
+          className={
+            "avatar-agent-input__mic" +
+            (voiceState === "listening" ? " is-listening" : voiceState === "transcribing" ? " is-transcribing" : "")
+          }
+          disabled={disabled}
+          aria-label={voiceState === "listening" ? "结束说话并发送" : "语音输入"}
+          title={
+            voiceState === "listening"
+              ? "正在听…再点一下结束并发送"
+              : voiceState === "transcribing"
+                ? "正在识别语音…"
+                : "语音输入（开口即打断当前回复）"
+          }
+          onClick={onToggleVoice}
+        >
+          <svg viewBox="0 0 20 20" width="15" height="15" aria-hidden="true">
+            <path
+              fill="currentColor"
+              d="M10 2.5a2.8 2.8 0 0 0-2.8 2.8v4.4a2.8 2.8 0 0 0 5.6 0V5.3A2.8 2.8 0 0 0 10 2.5zM5.2 9.5a.8.8 0 0 1 .8.8 4 4 0 0 0 8 0 .8.8 0 1 1 1.6 0 5.6 5.6 0 0 1-4.8 5.55v1.85h2a.8.8 0 1 1 0 1.6H7.2a.8.8 0 1 1 0-1.6h2v-1.85A5.6 5.6 0 0 1 4.4 10.3a.8.8 0 0 1 .8-.8z"
+            />
+          </svg>
+        </button>
+      ) : null}
 
       {onInterrupt && (pending || busy) ? (
         <button type="button" className="avatar-agent-input__send" aria-label="停止回复" title="停止回复（Esc）" onClick={interrupt}>

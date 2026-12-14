@@ -192,8 +192,9 @@ export class CompanionVoice {
   private audio: PlayableAudio | null = null;
   private url: string | null = null;
   private status: CompanionVoiceStatus = { lastSource: null, lastError: null };
-  /** 振幅口型用：当前播放的 AnalyserNode（每句话换新 audio 元素，对应新 analyser） */
+  /** 振幅口型用：当前播放的 AnalyserNode（每句话换新 audio 元素，复用单例 AudioContext） */
   private analyser: AnalyserNode | null = null;
+  private sourceNode: MediaElementAudioSourceNode | null = null;
   private audioCtx: AudioContext | null = null;
   private audioPlaying = false;
   private callbacks: SpeakCallbacks | null = null;
@@ -327,6 +328,10 @@ export class CompanionVoice {
 
   dispose(): void {
     this.cancel();
+    if (this.audioCtx) {
+      this.audioCtx.close().catch(() => {});
+      this.audioCtx = null;
+    }
   }
 
   private releaseAudio(): void {
@@ -342,6 +347,14 @@ export class CompanionVoice {
       (this.deps.revokeObjectUrl ?? ((u) => URL.revokeObjectURL(u)))(this.url);
       this.url = null;
     }
+    if (this.sourceNode) {
+      try {
+        this.sourceNode.disconnect();
+      } catch {
+        // ignore
+      }
+      this.sourceNode = null;
+    }
     if (this.analyser) {
       try {
         this.analyser.disconnect();
@@ -350,14 +363,10 @@ export class CompanionVoice {
       }
       this.analyser = null;
     }
-    if (this.audioCtx) {
-      this.audioCtx.close().catch(() => {});
-      this.audioCtx = null;
-    }
     this.audioPlaying = false;
   }
 
-  /** 把 HTMLAudioElement 接入 WebAudio，暴露实时频谱供口型驱动读取 */
+  /** 把 HTMLAudioElement 接入 WebAudio，暴露实时频谱供口型驱动读取（复用持久 AudioContext，避免句柄泄漏） */
   private attachAudioAnalysis(audio: PlayableAudio): void {
     try {
       const el = audio as unknown as HTMLAudioElement;
@@ -368,16 +377,20 @@ export class CompanionVoice {
       };
       const Ctor = w.AudioContext ?? w.webkitAudioContext;
       if (!Ctor) return;
-      if (!this.audioCtx) this.audioCtx = new Ctor();
+      if (!this.audioCtx || this.audioCtx.state === "closed") {
+        this.audioCtx = new Ctor();
+      }
       const src = this.audioCtx.createMediaElementSource(el);
       const analyser = this.audioCtx.createAnalyser();
       analyser.fftSize = 1024;
       analyser.smoothingTimeConstant = 0.6;
       src.connect(analyser);
       analyser.connect(this.audioCtx.destination);
+      this.sourceNode = src;
       this.analyser = analyser;
     } catch {
       // 环境不支持 WebAudio 时忽略，口型回落文本节奏
+      this.sourceNode = null;
       this.analyser = null;
     }
   }

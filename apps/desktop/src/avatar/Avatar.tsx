@@ -84,6 +84,8 @@ export function Avatar() {
   // 默认 null → 走 AvatarService 产品身体（void-vrm）。此前默认 frieza-3d 会加载不入库的
   // /models/frieza.glb，导致整个 React 树崩溃白屏。
   const [skinId, setSkinId] = useState<string | null>(null);
+  const skinIdRef = useRef<string | null>(null);
+  skinIdRef.current = skinId;
   // 最新渲染参数引用：供 mousemove 闭包读取，避免重注册监听
   const renderRef = useRef<RenderParams>(DEFAULT_RENDER);
 
@@ -160,7 +162,9 @@ export function Avatar() {
     };
 
     const unbindMood = eventBus.on("STATE_MOOD_CHANGED", (p) => setMood(p.mood));
-    const unbindMotion = eventBus.on("STATE_MOTION_CHANGED", (p) => setMotion(p.motion));
+    const unbindMotion = eventBus.on("STATE_MOTION_CHANGED", (p) => {
+      if (skinIdRef.current) setMotion(p.motion);
+    });
     const unbindRender = eventBus.on("STATE_RENDER_PARAMS_CHANGED", (p) => {
       const next: RenderParams = {
         eyeOpenRatio: p.eyeOpenRatio,
@@ -168,7 +172,7 @@ export function Avatar() {
         gazeBias: p.gazeBias,
       };
       renderRef.current = next;
-      setRender(next);
+      if (skinIdRef.current) setRender(next);
     });
     const unbindStatus = eventBus.on("SYSTEM_STATUS_CHANGED", (p) => {
       statusRef.current = p.status;
@@ -195,12 +199,14 @@ export function Avatar() {
       const base = calculateFrame(dx, dy, distance);
 
       const bias = renderRef.current.gazeBias;
-      // 函数式更新: 保留 tick 写入的 limbAngles, 避免鼠标移动时肢体角被冲掉
-      setFrame((f) => ({
-        ...f,
-        eyeOffset: { x: base.eyeOffset.x + bias.x, y: base.eyeOffset.y + bias.y },
-        bodyScale: base.bodyScale * renderRef.current.bodyScale,
-      }));
+      // 仅当激活了旧 2D 实验皮肤时才更新 React state（3D VRM 皮肤直接读 gazeBus，无需每 50ms 触发 React 重渲染）
+      if (skinIdRef.current) {
+        setFrame((f) => ({
+          ...f,
+          eyeOffset: { x: base.eyeOffset.x + bias.x, y: base.eyeOffset.y + bias.y },
+          bodyScale: base.bodyScale * renderRef.current.bodyScale,
+        }));
+      }
 
       // F1: 光标 → SVG 坐标, 供 gesture tick 算够指针角
       svgCursorRef.current = clientToSvg(vx, vy, rect);
@@ -238,7 +244,13 @@ export function Avatar() {
     if (isTauri()) {
       listen<{ x: number; y: number }>("global-mousemove", (event) => {
         const p = event.payload;
-        applyPointerViewport(p.x - window.screenX, p.y - window.screenY);
+        // Win32 GetCursorPos 返回物理像素坐标，而 WebView2 window.screenX/Y 及视口尺寸均为 CSS 逻辑像素；
+        // 高 DPI 缩放（如 125%/150%/200%）下需先按 devicePixelRatio 换算至逻辑坐标，消除视线偏移。
+        const dpr =
+          typeof window.devicePixelRatio === "number" && window.devicePixelRatio > 0
+            ? window.devicePixelRatio
+            : 1;
+        applyPointerViewport(p.x / dpr - window.screenX, p.y / dpr - window.screenY);
       })
         .then((fn) => {
           if (disposed) fn();
@@ -382,13 +394,15 @@ export function Avatar() {
         ragdoll,
         status: statusAngles,
       });
-      // 函数式更新: 保留 eyeOffset/bodyScale，叠加 idle 头部倾斜/浮动
-      setFrame((f) => ({
-        ...f,
-        limbAngles: final,
-        headTilt,
-        bodyBob,
-      }));
+      // 仅当激活了旧 2D 实验皮肤时才更新 React frame state，消除 3D VRM 模式下每 120ms 的无效树重渲染
+      if (skinIdRef.current) {
+        setFrame((f) => ({
+          ...f,
+          limbAngles: final,
+          headTilt,
+          bodyBob,
+        }));
+      }
       // 头部 idle 微摆：把行为树产出的 headTilt(度) 转发给视线总线，
       // 供 3D 皮肤映射到 head.rotation.z(roll)，与 gaze 占用的 Y/X 轴互不打架。
       // bodyBob 这版先不接——它和 spine.position.y 呼吸在"上下浮"语义上重叠，留待真机看头部效果后再定。

@@ -23,6 +23,8 @@ import { createTauriRelationshipRepository, attachRelationshipCloseHandler } fro
 import { companionSettings, isQuietHour } from "./companion/companion-settings";
 import { getLastUserActivityAt, isUserPresent } from "./companion/activity";
 import { conversationStore } from "./companion/conversation-store";
+import { desktopContextMonitor } from "./companion/desktop-context";
+import { setLatestRelationshipState } from "./companion/date-and-relationship";
 
 const DRIVE_TICK_MS = 1000;
 
@@ -36,6 +38,7 @@ export default function App() {
     let lifeLoop: LifeLoop | null = null;
     let presenceLayer: PresenceSensorLayer | null = null;
     let unbindMood: (() => void) | null = null;
+    let unbindRelationship: (() => void) | null = null;
     let runtimeKernel: RuntimeKernel | null = null;
     let unbindAvatarPersistence: (() => void) | null = null;
 
@@ -89,6 +92,12 @@ export default function App() {
         void setClickThrough(drowsy);
       });
 
+      // 长期关系阶段镜像 + 桌面轻感知（前台窗口脱敏归类 & 音乐律动监测）
+      unbindRelationship = eventBus.on("RELATIONSHIP_STATE_CHANGED", (p) => {
+        setLatestRelationshipState(p.state);
+      });
+      desktopContextMonitor.start();
+
       // ===== 闭环验证期：RuntimeKernel 负责把大脑接进运行中的程序 =====
       // 设计红线：App 只做装配，绝不在此直接 new CognitionEngine()。
       // 真引擎由 desktop 胶水 cognitionDriver 创建并注入 CognitionDriver 接口。
@@ -130,6 +139,9 @@ export default function App() {
 
     return () => {
       unbindMood?.();
+      unbindRelationship?.();
+      desktopContextMonitor.stop();
+      setLatestRelationshipState(null);
       unbindAvatarPersistence?.();
       runtimeKernel?.stop();
       lifeLoop?.stop();
