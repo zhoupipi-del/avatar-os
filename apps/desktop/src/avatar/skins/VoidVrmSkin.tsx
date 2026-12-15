@@ -28,6 +28,7 @@ import {
 } from "@avatar-os/runtime";
 import { NEUTRAL_EMOTIONAL_STATE, Mood } from "@avatar-os/primitives";
 import { gazeBus } from "./gazeBus";
+import { getCircadianLighting } from "../vrm/ambientLighting";
 import { loadVrm, disposeVrm } from "../vrm/load-vrm";
 import { loadSplatAsVrm } from "../vrm/load-splat";
 import { synthesizeMissingExpressions } from "../vrm/expression-synth";
@@ -82,6 +83,8 @@ import { SpeechPerformance } from "../../companion/speech-performance";
 import { useVoidCompanionExtras } from "./useVoidCompanionExtras";
 import { AmbientRhythmDriver, ambientRhythmBus } from "../../companion/desktop-context";
 import { reminderScheduler } from "../../companion/reminder-scheduler";
+import { RemoteDropInClient } from "../../companion/remote-dropin";
+import { multiAvatarTheater, type TheaterBanter } from "../../companion/multi-avatar-theater";
 import {
   deriveRelationshipTier,
   findTodaySpecialDates,
@@ -158,6 +161,7 @@ interface VrmEngine {
   unbindSettings?: () => void;
   /** 长期记忆提取器释放（清空闲定时器） */
   disposeMemoryExtractor?: () => void;
+  disposeRemoteDropIn?: () => void;
   /** 朗读门面：克隆声音（云端）/ 系统语音，负责在出声时启动嘴型 */
   voice?: CompanionVoice;
   /** 五元音频谱口型；无频谱时回落文本节奏。 */
@@ -949,6 +953,32 @@ function VoidModel({
       });
       reminderScheduler.start();
 
+      // 9c. 远程「上线」接收客户端（Relay 模式下，手机/网页端推送的消息实时让桌面小人说出来）
+      const remoteDropIn = new RemoteDropInClient({
+        getConfig: () => {
+          const s = companionSettings.get();
+          return {
+            enabled: s.brainMode === "cloud" && Boolean(s.cloudBaseUrl.trim()) && Boolean(s.cloudApiKey.trim()),
+            baseUrl: s.cloudBaseUrl,
+            token: s.cloudApiKey,
+            companionId: s.companionName.trim() || "default",
+          };
+        },
+        fetchImpl: localFetch,
+        onMessage: (msg) => {
+          if (cancelled) return;
+          engine.walker?.interrupt();
+          const spoken = msg.text.trim();
+          if (!spoken) return;
+          agentBody.setEmotion({ type: msg.emotion ?? "happy", intensity: 0.85 });
+          agentBody.playIntent({ type: "GREET", intensity: 0.85 });
+          agentBody.speakText(spoken);
+          memory.append("assistant", spoken);
+        },
+      });
+      remoteDropIn.start();
+      engine.disposeRemoteDropIn = () => remoteDropIn.stop();
+
       // 10. 重要纪念日每日首启主动守护（方向 3）：今天若匹配记忆里的生日/纪念日，主动开心庆祝并提醒
       void memoryStore.listActiveFacts().then((facts) => {
         if (cancelled) return;
@@ -1005,6 +1035,7 @@ function VoidModel({
         eng.unbindProactive?.();
         eng.stopIdleActivity?.();
         eng.disposeMemoryExtractor?.();
+        eng.disposeRemoteDropIn?.();
         restoreGait(eng.gaitSaved);
         eng.unbindSettings?.();
         eng.voice?.dispose();
@@ -1332,9 +1363,21 @@ export function VoidVrmSkin({ mood }: SkinProps) {
     applyModel(null);
   }, [applyModel]);
 
-  // 回话气泡：按文本长度自动淡出（此前会永久停留在角色身上）
+  // 回话气泡：按文本长度自动淡出（此前会永久停留在角色身上），并同步通知桌面小剧场副角色
+  const [theaterBanter, setTheaterBanter] = useState<TheaterBanter | null>(null);
+  useEffect(() => {
+    const unsub = multiAvatarTheater.subscribe((b) => {
+      setTheaterBanter(b);
+      window.setTimeout(() => {
+        setTheaterBanter((cur) => (cur?.at === b.at ? null : cur));
+      }, 4500);
+    });
+    return unsub;
+  }, []);
+
   useEffect(() => {
     if (!agentSpeech) return;
+    multiAvatarTheater.reactToMainSpeech(agentSpeech);
     const hideAfter = Date.now() + estimateSpeechHoldMs(agentSpeech);
     const handle = window.setInterval(() => {
       if (Date.now() >= hideAfter && !engineRef.current?.performance?.isActive()) {
@@ -1462,8 +1505,26 @@ export function VoidVrmSkin({ mood }: SkinProps) {
         style={{ width: "100%", height: "100%", background: "transparent" }}
       >
         <ambientLight intensity={0.8} />
-        <directionalLight position={[3, 5, 4]} intensity={1.3} />
-        <directionalLight position={[-3, 2, -2]} intensity={0.45} />
+        {(() => {
+          const prefersDark =
+            typeof window !== "undefined" &&
+            window.matchMedia?.("(prefers-color-scheme: dark)")?.matches;
+          const circadian = getCircadianLighting(new Date().getHours(), Boolean(prefersDark));
+          return (
+            <>
+              <directionalLight
+                position={[3, 5, 4]}
+                color={circadian.keyLightColor}
+                intensity={circadian.keyLightIntensity}
+              />
+              <directionalLight
+                position={[-3, 2, -2]}
+                color={circadian.fillLightColor}
+                intensity={circadian.fillLightIntensity}
+              />
+            </>
+          );
+        })()}
         <Suspense fallback={null}>
           {modelSrc ? <VoidModel
             key={modelSrc.key}
@@ -1497,6 +1558,14 @@ export function VoidVrmSkin({ mood }: SkinProps) {
           ) : (
             <span className="avatar-agent-speech__text">{agentSpeech}</span>
           )}
+        </div>
+      ) : null}
+      {theaterBanter ? (
+        <div className="avatar-agent-speech" style={{ bottom: "118px", opacity: 0.92 }}>
+          <span className="avatar-agent-speech__from">
+            {theaterBanter.peerEmoji} {theaterBanter.peerName}
+          </span>
+          <span className="avatar-agent-speech__text">{theaterBanter.text}</span>
         </div>
       ) : null}
 
